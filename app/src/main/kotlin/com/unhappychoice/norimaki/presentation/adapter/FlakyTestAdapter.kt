@@ -22,6 +22,8 @@ internal class FlakyTestAdapter(private val tests: List<FlakyTestSummary> = empt
             binding.testClass.text = test.className
             binding.testClass.isVisible = !test.className.isNullOrBlank()
             binding.testName.text = test.testName
+            binding.testFile.text = test.file
+            binding.testFile.isVisible = !test.file.isNullOrBlank()
             binding.occurrences.text = binding.root.context.getString(R.string.flaky_tests_occurrences, test.occurrences)
         }
     }
