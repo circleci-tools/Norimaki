@@ -25,7 +25,7 @@ class BuildOutputClient(
     private val token: String,
     private val client: OkHttpClient = OkHttpClient(),
     private val ioScheduler: Scheduler = Schedulers.io(),
-    private val outputByteLimit: Int = 1024 * 1024
+    private val outputByteLimit: Int = DEFAULT_OUTPUT_BYTE_LIMIT
 ) {
     private val rawClient = client.newBuilder().followRedirects(false).build()
 
@@ -221,6 +221,8 @@ private data class RawOutputResponse(val chunk: RawOutputChunk, val totalLength:
 internal class RawOutputHttpException(val status: Int) : IOException("Raw log request failed with HTTP $status")
 
 data class RawOutputChunk(val bytes: ByteArray, val limitReached: Boolean = false)
+
+internal const val DEFAULT_OUTPUT_BYTE_LIMIT = 1024 * 1024
 
 internal const val OUTPUT_LIMIT_MESSAGE = "\n[Action output limit reached.]\n"
 
