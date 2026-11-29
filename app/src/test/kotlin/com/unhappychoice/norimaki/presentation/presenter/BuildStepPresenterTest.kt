@@ -5,6 +5,7 @@ import com.unhappychoice.norimaki.MainActivity
 import com.github.unhappychoice.circleci.v1.response.Build
 import com.github.unhappychoice.circleci.v1.response.BuildAction
 import com.github.unhappychoice.circleci.v1.response.BuildStep
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
 import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.domain.model.BuildStepId
 import com.unhappychoice.norimaki.domain.service.SessionService
@@ -44,10 +45,6 @@ class BuildStepPresenterTest : DescribeSpec({
     fun build(lifecycleStatus: String, buildSteps: List<BuildStep>): Build = mockk {
         every { lifecycle } returns lifecycleStatus
         every { steps } returns buildSteps
-        every { vcsUrl } returns null
-        every { username } returns "owner"
-        every { reponame } returns "repo"
-        every { buildNum } returns 42
     }
 
     describe("completedActionLogs()") {
@@ -126,12 +123,12 @@ class BuildStepPresenterTest : DescribeSpec({
                     every { getBuild("github", "owner", "repo", 42) } returnsMany
                         listOf(Observable.just(running), Observable.just(runningSnapshot), Observable.just(finished))
                 }
-                val url = "https://circleci.com/api/private/output/raw/github/owner/repo/42/output/0/5"
+                val actionRef = BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5)
                 val output = mockk<BuildOutputClient> {
-                    every { fetchRawOutput(url, any()) } answers {
+                    every { fetchRawOutput(actionRef, any()) } answers {
                         Observable.just(RawOutputChunk(chunksByOffset[secondArg<Long>()] ?: byteArrayOf()))
                     }
-                    every { fetchFinalRawOutput(url, finalOffset, any()) } returns if (finalDownloadFails) {
+                    every { fetchFinalRawOutput(actionRef, finalOffset, any()) } returns if (finalDownloadFails) {
                         Observable.error(IOException("HTTP 503"))
                     } else {
                         Observable.just(RawOutputChunk(finalChunk.toByteArray()))
@@ -178,7 +175,7 @@ class BuildStepPresenterTest : DescribeSpec({
 
                     scheduler.advanceTimeTo(10, SECONDS)
                     verify(exactly = 3) { api.getBuild("github", "owner", "repo", 42) }
-                    verify(exactly = 1) { output.fetchFinalRawOutput(url, finalOffset, any()) }
+                    verify(exactly = 1) { output.fetchFinalRawOutput(actionRef, finalOffset, any()) }
                     presenter.logLoadFailed.value shouldBe finalDownloadFails
                     val expectedFinalLog = when {
                         finalDownloadFails -> retainedLog
@@ -202,6 +199,7 @@ class BuildStepPresenterTest : DescribeSpec({
             val initiallyCompleted = completion == "initial load"
             val running = action(5, null, 1)
             val completed = action(5, Date())
+            val catchUpOffset = if (initiallyCompleted) 0L else 5L
             val initialStep = BuildStep("Run tests", listOf(if (initiallyCompleted) completed else action(5, null), running))
             val updatedStep = BuildStep("Run tests", listOf(completed, running))
             val finishedStep = BuildStep("Run tests", listOf(completed, action(5, Date(), 1)))
@@ -211,19 +209,18 @@ class BuildStepPresenterTest : DescribeSpec({
                     Observable.just(build("finished", listOf(finishedStep)))
                 )
             }
-            val firstUrl = "https://circleci.com/api/private/output/raw/github/owner/repo/42/output/0/5"
-            val runningUrl = "https://circleci.com/api/private/output/raw/github/owner/repo/42/output/1/5"
+            val firstAction = BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5)
+            val runningAction = BuildActionRef(BuildId("github", "owner", "repo", 42), 1, 5)
             val output = mockk<BuildOutputClient> {
-                every { fetchRawOutput(firstUrl, any()) } answers {
+                every { fetchRawOutput(firstAction, any()) } answers {
                     Observable.just(RawOutputChunk("start".drop(secondArg<Long>().toInt()).toByteArray()))
                 }
-                every { fetchRawOutput(runningUrl, any()) } returns Observable.just(RawOutputChunk("x".toByteArray()))
-                val catchUpOffset = if (initiallyCompleted) 0L else 5L
-                every { fetchFinalRawOutput(firstUrl, catchUpOffset, any()) } returns
+                every { fetchRawOutput(runningAction, any()) } returns Observable.just(RawOutputChunk("x".toByteArray()))
+                every { fetchFinalRawOutput(firstAction, catchUpOffset, any()) } returns
                     Observable.just(RawOutputChunk("start done".drop(catchUpOffset.toInt()).toByteArray()))
-                every { fetchFinalRawOutput(firstUrl, 10L, any()) } returns
+                every { fetchFinalRawOutput(firstAction, 10L, any()) } returns
                     Observable.just(RawOutputChunk(" late".toByteArray()))
-                every { fetchFinalRawOutput(runningUrl, any(), any()) } returns
+                every { fetchFinalRawOutput(runningAction, any(), any()) } returns
                     Observable.just(RawOutputChunk("y".toByteArray()))
             }
             val presenter = BuildStepPresenter().apply {
@@ -240,19 +237,19 @@ class BuildStepPresenterTest : DescribeSpec({
                 try {
                     scheduler.advanceTimeTo(6, SECONDS)
                     val firstRequests = if (initiallyCompleted) 0 else 5
-                    verify(exactly = firstRequests) { output.fetchRawOutput(firstUrl, any()) }
-                    verify(exactly = 1) { output.fetchFinalRawOutput(firstUrl, any(), any()) }
+                    verify(exactly = firstRequests) { output.fetchRawOutput(firstAction, any()) }
+                    verify(exactly = 1) { output.fetchFinalRawOutput(firstAction, catchUpOffset, any()) }
                     observer.values().filterNot { it == "x" }.joinToString("") shouldBe "start done"
 
                     scheduler.advanceTimeTo(9, SECONDS)
                     observer.assertNotComplete().assertNoErrors()
-                    verify(exactly = firstRequests) { output.fetchRawOutput(firstUrl, any()) }
-                    verify(exactly = 1) { output.fetchFinalRawOutput(firstUrl, any(), any()) }
-                    verify(exactly = 10) { output.fetchRawOutput(runningUrl, any()) }
+                    verify(exactly = firstRequests) { output.fetchRawOutput(firstAction, any()) }
+                    verify(exactly = 1) { output.fetchFinalRawOutput(firstAction, any(), any()) }
+                    verify(exactly = 10) { output.fetchRawOutput(runningAction, any()) }
 
                     scheduler.advanceTimeTo(10, SECONDS)
                     observer.assertComplete().assertNoErrors()
-                    verify(exactly = 1) { output.fetchFinalRawOutput(firstUrl, 10L, any()) }
+                    verify(exactly = 1) { output.fetchFinalRawOutput(firstAction, 10L, any()) }
                     observer.values().filterNot { it == "x" || it == "y" }.joinToString("") shouldBe "start done late"
                     observer.values().last() shouldBe "y"
                 } finally {
@@ -277,17 +274,17 @@ class BuildStepPresenterTest : DescribeSpec({
                 Observable.just(initial), Observable.just(expanded), Observable.just(finished)
             )
         }
-        val urls = (0..2).map { "https://circleci.com/api/private/output/raw/github/owner/repo/42/output/$it/5" }
+        val actionRefs = (0..2).map { BuildActionRef(BuildId("github", "owner", "repo", 42), it, 5) }
         val output = mockk<BuildOutputClient> {
-            every { fetchRawOutput(urls[0], any()) } answers {
+            every { fetchRawOutput(actionRefs[0], any()) } answers {
                 Observable.just(RawOutputChunk("first".toByteArray().drop(secondArg<Long>().toInt()).toByteArray()))
             }
-            every { fetchRawOutput(urls[1], any()) } answers {
+            every { fetchRawOutput(actionRefs[1], any()) } answers {
                 Observable.just(RawOutputChunk(" second".toByteArray().drop(secondArg<Long>().toInt()).toByteArray()))
             }
-            every { fetchFinalRawOutput(urls[0], 5L, any()) } returns Observable.just(RawOutputChunk(" done".toByteArray()))
-            every { fetchFinalRawOutput(urls[1], 7L, any()) } returns Observable.empty()
-            every { fetchFinalRawOutput(urls[2], 0L, any()) } returns Observable.just(RawOutputChunk(" third".toByteArray()))
+            every { fetchFinalRawOutput(actionRefs[0], 5L, any()) } returns Observable.just(RawOutputChunk(" done".toByteArray()))
+            every { fetchFinalRawOutput(actionRefs[1], 7L, any()) } returns Observable.empty()
+            every { fetchFinalRawOutput(actionRefs[2], 0L, any()) } returns Observable.just(RawOutputChunk(" third".toByteArray()))
         }
         val presenter = BuildStepPresenter { output }.apply {
             di = DI {
@@ -460,11 +457,11 @@ class BuildStepPresenterTest : DescribeSpec({
                 every { getBuild("github", "owner", "repo", 42) } returnsMany
                     listOf(Observable.just(runningBuild), Observable.just(finishedBuild))
             }
-            val url = "https://circleci.com/api/private/output/raw/github/owner/repo/42/output/0/5"
+            val actionRef = BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5)
             val output = mockk<BuildOutputClient> {
-                every { fetchRawOutput(url, 0L) } returns Observable.just(RawOutputChunk("first".toByteArray()))
-                every { fetchRawOutput(url, 5L) } returns Observable.just(RawOutputChunk(byteArrayOf()))
-                every { fetchFinalRawOutput(url, 5L, any()) } returns if (outputFails) {
+                every { fetchRawOutput(actionRef, 0L) } returns Observable.just(RawOutputChunk("first".toByteArray()))
+                every { fetchRawOutput(actionRef, 5L) } returns Observable.just(RawOutputChunk(byteArrayOf()))
+                every { fetchFinalRawOutput(actionRef, 5L, any()) } returns if (outputFails) {
                     Observable.error(IOException("Final output unavailable"))
                 } else {
                     Observable.just(RawOutputChunk(" last\u001B]8;;https://example.test".toByteArray(), limitReached = true))
@@ -492,7 +489,7 @@ class BuildStepPresenterTest : DescribeSpec({
                 scope = presenter.attachToTestScope(view)
                 verify(exactly = 1) { view.showStep(runningStep) }
                 scheduler.triggerActions()
-                verify(exactly = 1) { output.fetchRawOutput(url, 0L) }
+                verify(exactly = 1) { output.fetchRawOutput(actionRef, 0L) }
                 presenter.logLines() shouldBe listOf("first")
                 scheduler.advanceTimeTo(4_999, MILLISECONDS)
                 verify(exactly = 1) { api.getBuild("github", "owner", "repo", 42) }
@@ -501,7 +498,7 @@ class BuildStepPresenterTest : DescribeSpec({
                 scheduler.advanceTimeTo(5, SECONDS)
                 verify(exactly = 2) { api.getBuild("github", "owner", "repo", 42) }
 
-                verify(exactly = 1) { output.fetchFinalRawOutput(url, 5L, any()) }
+                verify(exactly = 1) { output.fetchFinalRawOutput(actionRef, 5L, any()) }
                 presenter.logLoadFailed.value shouldBe outputFails
                 val expected = if (outputFails) "first" else "first last" + OUTPUT_LIMIT_MESSAGE
                 presenter.logLines() shouldBe expected.split('\n')
@@ -527,15 +524,15 @@ class BuildStepPresenterTest : DescribeSpec({
         val api = mockk<CircleCIAPIClientV1_1> {
             every { getBuild("github", "owner", "repo", 42) } answers { Observable.just(current) }
         }
-        val url = "https://circleci.com/api/private/output/raw/github/owner/repo/42/output/0/5"
+        val actionRef = BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5)
         val beforeStop = "\u001B[32mfirst\u001B]8;;https://example.test\u001B".toByteArray()
         val afterStart = "\\ next\u001B]8;;\u0007".toByteArray()
         val finalOffset = beforeStop.size.toLong() + afterStart.size
         val output = mockk<BuildOutputClient> {
-            every { fetchRawOutput(url, 0L) } returns Observable.just(RawOutputChunk(beforeStop))
-            every { fetchRawOutput(url, beforeStop.size.toLong()) } returns Observable.just(RawOutputChunk(afterStart))
-            every { fetchRawOutput(url, finalOffset) } returns Observable.just(RawOutputChunk(byteArrayOf()))
-            every { fetchFinalRawOutput(url, finalOffset, any()) } returns
+            every { fetchRawOutput(actionRef, 0L) } returns Observable.just(RawOutputChunk(beforeStop))
+            every { fetchRawOutput(actionRef, beforeStop.size.toLong()) } returns Observable.just(RawOutputChunk(afterStart))
+            every { fetchRawOutput(actionRef, finalOffset) } returns Observable.just(RawOutputChunk(byteArrayOf()))
+            every { fetchFinalRawOutput(actionRef, finalOffset, any()) } returns
                 Observable.just(RawOutputChunk(" done".toByteArray()))
         }
         val presenter = BuildStepPresenter({ formatting }, LogChunkFormatter::format) { output }.apply {
@@ -566,7 +563,7 @@ class BuildStepPresenterTest : DescribeSpec({
             presenter.logLines() shouldBe emptyList()
 
             lifecycle.start()
-            verify(exactly = 1) { output.fetchRawOutput(url, beforeStop.size.toLong()) }
+            verify(exactly = 1) { output.fetchRawOutput(actionRef, beforeStop.size.toLong()) }
             formatting.triggerActions()
             presenter.logLines() shouldBe listOf("first next")
             verify(exactly = 2) { api.getBuild("github", "owner", "repo", 42) }
@@ -584,7 +581,7 @@ class BuildStepPresenterTest : DescribeSpec({
 
             lifecycle.start()
             verify(exactly = 1) { view.showStep(finishedStep) }
-            verify(exactly = 1) { output.fetchFinalRawOutput(url, finalOffset, any()) }
+            verify(exactly = 1) { output.fetchFinalRawOutput(actionRef, finalOffset, any()) }
             formatting.triggerActions()
             presenter.logLines() shouldBe listOf("first next done")
             presenter.log[0].map { it.color }.distinct() shouldBe listOf(0xFF00F000.toInt())
