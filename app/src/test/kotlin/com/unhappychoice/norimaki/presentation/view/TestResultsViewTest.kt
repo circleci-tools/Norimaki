@@ -173,6 +173,14 @@ class TestResultsViewTest {
     }
 
     @Test
+    fun showsTheDisplayLimitWithoutRetryWhenNoPageHasLoaded() {
+        withResults(Observable.just(TestResults.LimitReached)) { view ->
+            assertStatus(view, R.string.test_results_limit_reached)
+            assertEquals(View.GONE, view.findViewById<Button>(R.id.retry).visibility)
+        }
+    }
+
+    @Test
     fun displaysEarlierFailuresAndAnIncompleteStatusWhenEitherLimitIsReached() {
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
