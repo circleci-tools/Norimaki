@@ -56,7 +56,7 @@ class CompletedStepLogsTest {
         val presenter = BuildStepPresenter({ formatting }, { formatter, chunk ->
             formattingThreads.add(Thread.currentThread())
             formatter.format(chunk)
-        }, ::outputClient).apply {
+        }, createOutputClient = ::outputClient).apply {
             di = DI {
                 bind<BuildId>() with singleton { BuildId("github", "owner", "repo", 42) }
                 bind<BuildStepId>() with singleton { BuildStepId(null, legacyName = step.name) }
@@ -114,7 +114,7 @@ class CompletedStepLogsTest {
         val urls = listOf("first", "failed", "last").map { "https://circleci.com/$it" }
 
         completedActionLogs(urls, fetchOutput = outputClient("token")::fetchOutput)
-            .test()
+            .map { it.text }.test()
             .assertResult("first output", "\n[Some output could not be loaded.]\n", "last output")
     }
 

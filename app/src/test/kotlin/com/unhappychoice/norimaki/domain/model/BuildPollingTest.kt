@@ -24,24 +24,6 @@ class BuildPollingTest : DescribeSpec({
         }
     }
 
-    describe("Build.rawOutputUrl()") {
-        it("should point to the raw output of the action") {
-            val build = mockk<Build> {
-                every { vcsUrl } returns "https://github.com/circleci-tools/Norimaki"
-                every { username } returns "circleci-tools"
-                every { reponame } returns "Norimaki"
-                every { buildNum } returns 42
-            }
-            val buildAction = mockk<BuildAction> {
-                every { index } returns 0
-                every { step } returns 101
-            }
-
-            build.rawOutputUrl(buildAction) shouldBe
-                "https://circleci.com/api/private/output/raw/github/circleci-tools/Norimaki/42/output/0/101"
-        }
-    }
-
     describe("BuildStep.isFinished()") {
         it("should be true when every action has ended") {
             BuildStep("test", listOf(action(Date()), action(Date()))).isFinished() shouldBe true

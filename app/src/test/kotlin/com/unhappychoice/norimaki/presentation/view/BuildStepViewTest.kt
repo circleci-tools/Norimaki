@@ -11,6 +11,8 @@ import android.widget.EditText
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import com.unhappychoice.norimaki.R
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
+import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.extension.Variable
 import com.unhappychoice.norimaki.extension.removeAnsiEscapeCode
 import com.unhappychoice.norimaki.infrastructure.output.RawOutputChunk
@@ -322,7 +324,7 @@ class BuildStepViewTest {
     fun findsHyperlinkLabelsAndIgnoresSplitOsc8TargetsAndParameters() {
         assertSearchOmitsHyperlinkControls { chunks ->
             completedActionLogs(listOf("action")) { Observable.fromIterable(chunks) }
-                .toList().blockingGet()
+                .map { it.text }.toList().blockingGet()
         }
     }
 
@@ -333,7 +335,8 @@ class BuildStepViewTest {
             val parts = chunks.map { it.toByteArray() }
             val partsByOffset = parts.runningFold(0L) { offset, part -> offset + part.size }
                 .zip(parts).toMap()
-            val output = pollActionOutputs(mapOf("action" to false), finished, { _, offset ->
+            val action = BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5)
+            val output = pollActionOutputs(mapOf(action to false), finished, { _, offset ->
                 Observable.just(RawOutputChunk(partsByOffset.getValue(offset)))
             }, scheduler, fetchFinalOutput = { _, offset ->
                 assertEquals(parts.dropLast(1).sumOf { it.size.toLong() }, offset)
@@ -344,7 +347,7 @@ class BuildStepViewTest {
             output.assertNotComplete()
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
             output.assertComplete().assertNoErrors()
-            output.values()
+            output.values().map { it.text }
         }
     }
 
