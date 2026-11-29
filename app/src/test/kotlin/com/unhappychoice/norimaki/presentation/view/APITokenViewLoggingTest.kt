@@ -84,8 +84,8 @@ class APITokenViewLoggingTest {
             val activity = controller.get().apply { setTheme(R.style.AppTheme) }
             val preferences = activity.getSharedPreferences("token-replacement", Context.MODE_PRIVATE)
             val key = KeyGenerator.getInstance("AES").generateKey()
-            val readable = APITokenPreference(preferences, key).apply { token = "saved-token" }
-            val unwritable = APITokenPreference(preferences, SecretKeySpec(ByteArray(5), "AES"))
+            val readable = APITokenPreference(preferences) { key }.apply { token = "saved-token" }
+            val unwritable = APITokenPreference(preferences) { SecretKeySpec(ByteArray(5), "AES") }
             var verification = SingleSubject.create<User>()
             var destination = unwritable
             val session = SessionService(
