@@ -8,11 +8,11 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.github.unhappychoice.circleci.CircleCIAPIClientV1_1
 import com.github.unhappychoice.circleci.v1.response.Build
-import com.unhappychoice.norimaki.domain.model.BuildId
+import com.unhappychoice.norimaki.ArtifactDownloadTestApplication
 import com.unhappychoice.norimaki.MainActivity
 import com.unhappychoice.norimaki.R
+import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.domain.service.SessionService
-import com.unhappychoice.norimaki.infrastructure.preference.APITokenPreference
 import com.unhappychoice.norimaki.presentation.presenter.testSession
 import com.unhappychoice.norimaki.presentation.screen.BuildScreen
 import com.unhappychoice.norimaki.presentation.screen.core.Screen
@@ -36,13 +36,12 @@ import org.kodein.di.bind
 import org.kodein.di.singleton
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], application = ArtifactDownloadTestApplication::class)
 class BuildRebuildViewTest {
     private val buildId = BuildId("github", "owner", "repo", 123)
     private val build = mockk<Build>()
@@ -102,8 +101,39 @@ class BuildRebuildViewTest {
         }
     }
 
+    @Test
+    fun showsCancelFailureAndClearsItWhenCancelIsRetried() {
+        val loaded = PublishSubject.create<Build>()
+        val failed = PublishSubject.create<Build>()
+        val retried = PublishSubject.create<Build>()
+        val running = mockk<Build>(relaxed = true) {
+            every { lifecycle } returns "running"
+            every { status } returns "running"
+        }
+        every { api.getBuild("github", "owner", "repo", 123) } returns loaded
+        every { api.cancelBuild("github", "owner", "repo", 123) } returnsMany listOf(failed, retried)
+
+        withBuildScreen { activity, view ->
+            loaded.onNext(running)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val error = view.findViewById<TextView>(R.id.cancelError)
+            val cancel = activity.getString(R.string.cancel_build)
+            assertEquals(View.GONE, error.visibility)
+            view.selectAction(cancel)
+            failed.onError(IllegalStateException("Cancel failed"))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(error.isShown)
+            assertEquals(activity.getString(R.string.build_cancel_error), error.text.toString())
+
+            view.selectAction(cancel)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(View.GONE, error.visibility)
+            verify(exactly = 2) { api.cancelBuild("github", "owner", "repo", 123) }
+        }
+    }
+
     private fun withBuildScreen(test: (MainActivity, BuildView) -> Unit) {
-        APITokenPreference(RuntimeEnvironment.getApplication()).token = "dummy-token"
         val paused = TestScheduler()
         RxJavaPlugins.setIoSchedulerHandler { paused }
 
@@ -119,6 +149,7 @@ class BuildRebuildViewTest {
                 }
             })
             shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+            paused.triggerActions()
             RxJavaPlugins.setIoSchedulerHandler { Schedulers.trampoline() }
             test(activity, activity.binding.containerView.getChildAt(0) as BuildView)
         }
