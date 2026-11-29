@@ -8,7 +8,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.reactivex.Single
+import io.reactivex.subjects.SingleSubject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,20 +18,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.IOException
-import javax.crypto.KeyGenerator
+import java.security.UnrecoverableKeyException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class APITokenPreferenceTest {
-    @Test
-    fun roundTripsTheStoredTokenThroughTheDefaultConstructor() {
-        val preference = APITokenPreference(RuntimeEnvironment.getApplication())
-
-        preference.token = "a-dummy-token"
-
-        assertEquals("a-dummy-token", preference.token)
-    }
-
     @Test
     fun defaultsToAnEmptyTokenWhenNothingIsStored() {
         val preference = APITokenPreference(RuntimeEnvironment.getApplication())
@@ -38,38 +31,56 @@ class APITokenPreferenceTest {
     }
 
     @Test
-    fun neverWritesTheTokenInPlaintextWhenAKeyIsAvailable() {
+    fun storesCiphertextOnSignInAndRestoresItInANewSession() {
         val preferences = fakeSharedPreferences()
-        val preference = APITokenPreference(preferences, generateAesKey())
+        val key = generateAesKey()
+        val session = sessionUsing(APITokenPreference(preferences) { key })
 
-        preference.token = "a-dummy-token"
+        session.replace("a-dummy-token").test().assertComplete().assertValue { it.token == "a-dummy-token" }
 
         assertNotEquals("a-dummy-token", preferences.getString(TOKEN_KEY, null))
-        assertEquals("a-dummy-token", preference.token)
+        val freshSession = sessionUsing(APITokenPreference(preferences) { key })
+        freshSession.restore().test().assertComplete().assertValue { it.token == "a-dummy-token" }
     }
 
     @Test
     fun treatsUndecryptableStoredDataAsNoTokenInsteadOfCrashing() {
         val preferences = fakeSharedPreferences()
         preferences.edit().putString(TOKEN_KEY, "not-a-valid-ciphertext").apply()
-        val preference = APITokenPreference(preferences, generateAesKey())
+        val preference = APITokenPreference(preferences, ::generateAesKey)
 
         assertEquals("", preference.token)
     }
 
     @Test
-    fun fallsBackToPlainStorageWhenNoKeyIsAvailable() {
-        val preferences = fakeSharedPreferences()
-        val preference = APITokenPreference(preferences, secretKey = null)
+    fun reportsKeyLookupFailureAfterVerificationAndPreservesPreferences() {
+        val context = RuntimeEnvironment.getApplication()
+        val preferences = context.getSharedPreferences(API_TOKEN_PREFERENCE_NAME, 0)
+        val key = generateAesKey()
+        APITokenPreference(preferences) { key }.token = "previous-token"
+        val previous = preferences.all
+        val failure = UnrecoverableKeyException("Key lookup failed")
+        val verification = SingleSubject.create<User>()
 
-        preference.token = "a-dummy-token"
+        withAndroidKeyStore({ throw failure }) {
+            val session = sessionUsing(APITokenPreference(context), verification)
+            val signIn = session.replace("unsaved-token").test()
+            signIn.assertNotTerminated()
 
-        assertEquals("a-dummy-token", preference.token)
+            verification.onSuccess(mockk())
+
+            signIn.assertError(failure).assertNoValues()
+            assertFalse(session.hasVerifiedSession)
+            assertEquals(previous, preferences.all)
+        }
     }
 
     @Test
     fun restoresThePreviousSessionAfterATokenWriteFails() {
-        var storedToken: String? = "previous-token"
+        val key = generateAesKey()
+        val original = fakeSharedPreferences()
+        APITokenPreference(original) { key }.token = "previous-token"
+        var storedToken = original.getString(TOKEN_KEY, null)
         val preferences = mockk<SharedPreferences>()
         val editor = mockk<SharedPreferences.Editor>()
         val pendingToken = slot<String>()
@@ -80,21 +91,23 @@ class APITokenPreferenceTest {
             storedToken = pendingToken.captured
             false
         }
-        val preference = APITokenPreference(preferences, secretKey = null)
-        val session = SessionService(
-            readToken = { preference.token },
-            writeToken = { preference.token = it },
-            createClient = { mockk<CircleCIAPIClientV1_1>() },
-            verify = { Single.just(mockk<User>()) }
-        )
+        val session = sessionUsing(APITokenPreference(preferences) { key })
 
         session.replace("unsaved-token").test().assertError(IOException::class.java)
 
         session.restore().test().assertComplete().assertValue { it.token == "previous-token" }
     }
 
+    private fun sessionUsing(
+        preference: APITokenPreference,
+        verification: Single<User> = Single.just(mockk())
+    ) = SessionService(
+        readToken = { preference.token },
+        writeToken = { preference.token = it },
+        createClient = { mockk<CircleCIAPIClientV1_1>() },
+        verify = { verification }
+    )
+
     private fun fakeSharedPreferences() =
         RuntimeEnvironment.getApplication().getSharedPreferences("test_${System.nanoTime()}", 0)
-
-    private fun generateAesKey() = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
 }

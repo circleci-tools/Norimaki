@@ -13,6 +13,8 @@ import com.unhappychoice.norimaki.MainActivity
 import com.unhappychoice.norimaki.R
 import com.unhappychoice.norimaki.domain.service.SessionService
 import com.unhappychoice.norimaki.infrastructure.preference.APITokenPreference
+import com.unhappychoice.norimaki.infrastructure.preference.generateAesKey
+import com.unhappychoice.norimaki.infrastructure.preference.withAndroidKeyStore
 import com.unhappychoice.norimaki.presentation.presenter.testSession
 import com.unhappychoice.norimaki.presentation.screen.BuildScreen
 import com.unhappychoice.norimaki.presentation.screen.core.Screen
@@ -43,6 +45,7 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class BuildRebuildViewTest {
+    private val key = generateAesKey()
     private val buildId = BuildId("github", "owner", "repo", 123)
     private val build = mockk<Build>()
     private val api = mockk<CircleCIAPIClientV1_1> {
@@ -96,7 +99,7 @@ class BuildRebuildViewTest {
         }
     }
 
-    private fun withBuildScreen(test: (MainActivity, BuildView) -> Unit) {
+    private fun withBuildScreen(test: (MainActivity, BuildView) -> Unit) = withAndroidKeyStore({ key }) {
         APITokenPreference(RuntimeEnvironment.getApplication()).token = "dummy-token"
         val paused = TestScheduler()
         RxJavaPlugins.setIoSchedulerHandler { paused }
