@@ -194,6 +194,40 @@ class WorkflowPresenterTest : DescribeSpec({
             verify(exactly = 2) { client.approve("run", "request") }
         }
 
+        mapOf(
+            "accepted" to R.string.workflow_approval_submitted,
+            "failed" to R.string.workflow_approval_error
+        ).forEach { (outcome, message) ->
+            it("does not replay a reconciled $outcome approval when reopening the workflow") {
+                val session = testSession(mockk())
+                val post = CompletableSubject.create()
+                val client = mockk<WorkflowClient> {
+                    every { jobs("run") } returns Single.just(WorkflowJobs(listOf(hold)))
+                    every { approve("run", "request") } returns post
+                }
+                val view = mockk<WorkflowView>()
+                val original = presenter(client, session = session, view = view)
+                val updates = original.updates.test()
+
+                original.approve(hold)
+                if (outcome == "accepted") post.onComplete() else post.onError(IOException())
+                updates.values().last() shouldBe WorkflowState(listOf(hold), message = message)
+                verify(exactly = 2) { client.jobs("run") }
+
+                original.refresh()
+                updates.values().last() shouldBe WorkflowState(listOf(hold))
+                original.dropView(view)
+                scope?.destroy()
+
+                val reopened = presenter(client, session = session)
+                reopened.updates.test().values().last() shouldBe WorkflowState(listOf(hold))
+                verify(exactly = 4) { client.jobs("run") }
+                reopened.canApprove(hold) shouldBe (outcome == "failed")
+                if (outcome == "accepted") reopened.approve(hold)
+                verify(exactly = 1) { client.approve("run", "request") }
+            }
+        }
+
         it("keeps the POST in flight when the submitting screen is dropped") {
             val session = testSession(mockk())
             val post = CompletableSubject.create()
