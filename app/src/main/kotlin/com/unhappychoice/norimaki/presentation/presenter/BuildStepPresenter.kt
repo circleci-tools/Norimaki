@@ -3,10 +3,10 @@ package com.unhappychoice.norimaki.presentation.presenter
 import com.github.unhappychoice.circleci.CircleCIAPIClientV1_1
 import com.github.unhappychoice.circleci.v1.response.Build
 import com.github.unhappychoice.circleci.v1.response.BuildStep
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
 import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.domain.model.BuildStepId
 import com.unhappychoice.norimaki.domain.model.isFinished
-import com.unhappychoice.norimaki.domain.model.rawOutputUrl
 import com.unhappychoice.norimaki.extension.AnsiEscapeStream
 import com.unhappychoice.norimaki.extension.Utf8StreamDecoder
 import com.unhappychoice.norimaki.extension.Variable
@@ -145,7 +145,7 @@ class BuildStepPresenter internal constructor(
         progress: RawOutputProgress? = null,
         delivery: Scheduler = Schedulers.trampoline()
     ): Observable<String> {
-        val actions = build.actionCompletion(buildStep)
+        val actions = buildId.actionCompletion(buildStep)
         val snapshots = if (build.isFinished() || buildStep.isFinished()) {
             Observable.just(ActionSnapshot(actions, finished = true))
         } else {
@@ -158,7 +158,7 @@ class BuildStepPresenter internal constructor(
             progress = progress,
             delivery = delivery,
             processing = outputProcessingScheduler(),
-            fetchFinalOutput = { url, offset -> outputClient.fetchFinalRawOutput(url, offset) }
+            fetchFinalOutput = { action, offset -> outputClient.fetchFinalRawOutput(action, offset) }
         )
     }
 
@@ -168,7 +168,7 @@ class BuildStepPresenter internal constructor(
         }.delaySubscription(BuildPresenter.BUILD_POLLING_SECONDS, TimeUnit.SECONDS).map { build ->
             val step = stepId.resolve(build.steps)
             ActionSnapshot(
-                build.actionCompletion(step),
+                buildId.actionCompletion(step),
                 build.isFinished() || step?.isFinished() == true
             )
         }
@@ -222,10 +222,10 @@ internal fun completedActionLogs(
             .filter { it.isNotEmpty() }
     }
 
-private fun Build.actionCompletion(step: BuildStep?): Map<String, Boolean> =
-    step?.actions.orEmpty().associate { rawOutputUrl(it) to (it.endTime != null) }
+private fun BuildId.actionCompletion(step: BuildStep?): Map<BuildActionRef, Boolean> =
+    step?.actions.orEmpty().associate { BuildActionRef(this, it.index, it.step) to (it.endTime != null) }
 
-internal data class ActionSnapshot(val actionCompletion: Map<String, Boolean>, val finished: Boolean)
+internal data class ActionSnapshot(val actionCompletion: Map<BuildActionRef, Boolean>, val finished: Boolean)
 
 private class StepOutputProgress {
     var formatter = LogChunkFormatter()
@@ -238,31 +238,31 @@ private class StepOutputProgress {
 }
 
 internal class RawOutputProgress {
-    val actions = AtomicReference(emptyMap<String, Boolean>())
-    val caughtUpUrls = mutableSetOf<String>()
-    val cursors = mutableMapOf<String, RawActionCursor>()
-    val finishedUrls = mutableSetOf<String>()
+    val actions = AtomicReference(emptyMap<BuildActionRef, Boolean>())
+    val caughtUpActions = mutableSetOf<BuildActionRef>()
+    val cursors = mutableMapOf<BuildActionRef, RawActionCursor>()
+    val finishedActions = mutableSetOf<BuildActionRef>()
     val started get() = actions.get().isNotEmpty()
 
-    fun rememberActions(completion: Map<String, Boolean>) {
+    fun rememberActions(completion: Map<BuildActionRef, Boolean>) {
         val known = actions.get()
-        actions.set(known + completion.mapValues { (url, finished) -> finished || known[url] == true })
+        actions.set(known + completion.mapValues { (action, finished) -> finished || known[action] == true })
     }
 }
 
 internal fun pollActionOutputs(
-    initialActionCompletion: Map<String, Boolean>,
+    initialActionCompletion: Map<BuildActionRef, Boolean>,
     snapshots: Observable<ActionSnapshot>,
-    fetchOutput: (String, Long) -> Observable<RawOutputChunk>,
+    fetchOutput: (BuildActionRef, Long) -> Observable<RawOutputChunk>,
     scheduler: Scheduler = Schedulers.computation(),
     progress: RawOutputProgress? = null,
     delivery: Scheduler = Schedulers.trampoline(),
     processing: Scheduler = Schedulers.trampoline(),
-    fetchFinalOutput: (String, Long) -> Observable<RawOutputChunk> = fetchOutput
+    fetchFinalOutput: (BuildActionRef, Long) -> Observable<RawOutputChunk> = fetchOutput
 ): Observable<String> = Observable.defer {
     val state = progress ?: RawOutputProgress()
     state.rememberActions(initialActionCompletion)
-    val finishedUrls = state.finishedUrls
+    val finishedActions = state.finishedActions
     val reading = AtomicBoolean()
     val stepFinished = snapshots
         .doOnNext { snapshot -> state.rememberActions(snapshot.actionCompletion) }
@@ -272,21 +272,21 @@ internal fun pollActionOutputs(
         .takeUntil(stepFinished)
         .concatWith(Observable.just(true))
         .concatMap { finishing ->
-            val reads = state.actions.get().filterKeys { url ->
-                url !in finishedUrls && (finishing || url !in state.caughtUpUrls)
-            }.map { (url, finished) ->
+            val reads = state.actions.get().filterKeys { action ->
+                action !in finishedActions && (finishing || action !in state.caughtUpActions)
+            }.map { (action, finished) ->
                 val read = Observable.defer {
-                    val cursor = state.cursors[url] ?: RawActionCursor()
+                    val cursor = state.cursors[action] ?: RawActionCursor()
                     val fetch = if (finishing || finished) fetchFinalOutput else fetchOutput
-                    readActionOutput(cursor, fetch(url, cursor.offset), finishing, processing)
+                    readActionOutput(cursor, fetch(action, cursor.offset), finishing, processing)
                         .observeOn(delivery, true)
                         .map { chunk ->
                             // Commit parser state and offset alongside the text queued for display.
-                            state.cursors[url] = chunk.cursor
-                            if (chunk.finished) finishedUrls.add(url)
+                            state.cursors[action] = chunk.cursor
+                            if (chunk.finished) finishedActions.add(action)
                             chunk.text
                         }
-                        .doOnComplete { if (!finishing && finished) state.caughtUpUrls.add(url) }
+                        .doOnComplete { if (!finishing && finished) state.caughtUpActions.add(action) }
                 }
                 if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
             }

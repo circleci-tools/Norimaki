@@ -1,5 +1,7 @@
 package com.unhappychoice.norimaki.infrastructure.output
 
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
+import com.unhappychoice.norimaki.domain.model.BuildId
 import com.sun.net.httpserver.HttpServer
 import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
@@ -19,14 +21,14 @@ import java.util.concurrent.TimeUnit.SECONDS
 
 class BuildOutputCancellationTest : DescribeSpec({
     it("cancels a completed log download during a response body read") {
-        verifyDownloadCancellation("""[{"message":"completed log"}]""") { client, url ->
-            client.fetchOutput(url).subscribeOn(Schedulers.io())
+        verifyDownloadCancellation("""[{"message":"completed log"}]""") { client ->
+            client.fetchOutput("https://circleci.com/log").subscribeOn(Schedulers.io())
         }
     }
 
     it("cancels a live log download during a response body read after a same-origin redirect") {
-        verifyDownloadCancellation("live log", redirect = true) { client, url ->
-            client.fetchRawOutput(url, 0)
+        verifyDownloadCancellation("live log", redirect = true) { client ->
+            client.fetchRawOutput(BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5), 0)
         }
     }
 })
@@ -34,7 +36,7 @@ class BuildOutputCancellationTest : DescribeSpec({
 private fun verifyDownloadCancellation(
     body: String,
     redirect: Boolean = false,
-    fetch: (BuildOutputClient, String) -> Observable<*>
+    fetch: (BuildOutputClient) -> Observable<*>
 ) {
     val firstByteSent = CountDownLatch(1)
     val releaseRemainingBody = CountDownLatch(1)
@@ -57,7 +59,7 @@ private fun verifyDownloadCancellation(
     val localUrl = "http://127.0.0.1:${server.address.port}/log".toHttpUrl()
     val httpClient = OkHttpClient.Builder().readTimeout(30, SECONDS).addInterceptor { chain ->
         val request = chain.request()
-        if (request.url.encodedPath == "/redirect") {
+        if (redirect && request.url.encodedPath != "/log") {
             Response.Builder()
                 .request(request)
                 .protocol(Protocol.HTTP_1_1)
@@ -82,8 +84,7 @@ private fun verifyDownloadCancellation(
             if (call.isCanceled()) canceledCallFailed.countDown()
         }
     }).build()
-    val url = if (redirect) "https://circleci.com/redirect" else "https://circleci.com/log"
-    val observer = fetch(BuildOutputClient("token", httpClient), url).test()
+    val observer = fetch(BuildOutputClient("token", httpClient)).test()
 
     try {
         firstByteSent.await(5, SECONDS) shouldBe true
