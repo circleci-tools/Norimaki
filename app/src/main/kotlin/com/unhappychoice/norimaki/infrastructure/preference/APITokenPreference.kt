@@ -40,7 +40,10 @@ class APITokenPreference internal constructor(
         val stored = preferences.getString(TOKEN_KEY, null) ?: return@synchronized null
         if (IV_SEPARATOR in stored) return@synchronized stored
 
-        preferences.edit().remove(TOKEN_KEY).commit()
+        if (!preferences.edit().remove(TOKEN_KEY).commit()) {
+            // A failed commit removes the in-memory entry. Restore it so the next read can retry.
+            preferences.edit().putString(TOKEN_KEY, stored).commit()
+        }
         null
     }
 
