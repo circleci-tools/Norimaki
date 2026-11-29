@@ -13,6 +13,7 @@ import io.reactivex.Single
 import io.reactivex.schedulers.Schedulers
 import io.reactivex.subjects.BehaviorSubject
 import io.reactivex.subjects.CompletableSubject
+import io.reactivex.subjects.ReplaySubject
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,19 +23,26 @@ class VerifiedSession(
     val user: User,
     val client: CircleCIAPIClientV1_1
 ) {
-    internal fun startRebuild(buildId: BuildId, clearCache: Boolean, cancel: Observable<*>): Observable<Build>? {
-        if (!pendingRebuilds.add(buildId)) return null
-        val release: () -> Unit = { pendingRebuilds.remove(buildId) }
-        if (clearCache) return client.rebuildWithoutCache(buildId, cancel = cancel, onFinished = release)
-
-        return Observable.defer {
-            client.retryBuild(buildId.vcsType, buildId.owner, buildId.repository, buildId.number)
+    internal fun startRebuild(buildId: BuildId, clearCache: Boolean): Observable<Build>? {
+        if (ended.hasComplete() || !pendingRebuilds.add(buildId)) return null
+        // The session subscribes immediately, and the initiating view observes only the result.
+        val result = ReplaySubject.createWithSize<Build>(1)
+        Observable.defer {
+            when {
+                ended.hasComplete() -> Observable.empty<Build>()
+                clearCache -> client.rebuildWithoutCache(buildId)
+                else -> client.retryBuild(buildId.vcsType, buildId.owner, buildId.repository, buildId.number)
+            }
         }
             .subscribeOn(Schedulers.io())
-            .takeUntil(cancel)
+            .takeUntil(ended.toObservable<Unit>())
             .doOnError { it.printStackTrace() }
-            .doFinally(release)
+            .doOnTerminate { pendingRebuilds.remove(buildId) }
+            .subscribe(result)
+        return result.hide()
     }
+
+    internal fun end() = ended.onComplete()
 
     internal fun startCancel(buildId: BuildId, cancel: Observable<*>): Observable<Build>? {
         if (!pendingCancels.add(buildId)) return null
@@ -59,6 +67,7 @@ class VerifiedSession(
     internal val workflowApprovalCount: Int get() = approvals.size
 
     private val approvals = ConcurrentHashMap<String, WorkflowApprovals>()
+    private val ended = CompletableSubject.create()
     private val pendingRebuilds = Collections.newSetFromMap(ConcurrentHashMap<BuildId, Boolean>())
     private val pendingCancels = Collections.newSetFromMap(ConcurrentHashMap<BuildId, Boolean>())
 }
@@ -140,7 +149,7 @@ class SessionService(
     ): Single<VerifiedSession> = Single.defer {
         synchronized(lock) {
             checkCurrentAuthentication(currentAttempt, request)
-            if (!preserveSession) active.onNext(None)
+            if (!preserveSession) publish(None)
         }
         require(token.isNotBlank()) { "Enter an API token" }
         val client = createClient(token)
@@ -151,7 +160,7 @@ class SessionService(
                     saveAndPublish(session, currentAttempt, request)
                 } else synchronized(publicationLock) {
                     checkCurrentAuthentication(currentAttempt, request)
-                    active.onNext(Some(session))
+                    publish(Some(session))
                 }
             }
             session
@@ -166,11 +175,16 @@ class SessionService(
         try {
             // Once the write starts, publish its success before starting any waiting replacement.
             saveToken(session.token)
-            active.onNext(Some(session))
+            publish(Some(session))
         } finally {
             synchronized(publicationLock) { pendingSave = null }
             save.onComplete()
         }
+    }
+
+    private fun publish(session: Optional<VerifiedSession>) {
+        active.value?.toNullable()?.end()
+        active.onNext(session)
     }
 
     private fun saveToken(token: String) {
