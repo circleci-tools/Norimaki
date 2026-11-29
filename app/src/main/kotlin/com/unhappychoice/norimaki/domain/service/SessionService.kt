@@ -75,6 +75,8 @@ class SessionService(
 ) {
     private val active = BehaviorSubject.createDefault<Optional<VerifiedSession>>(None)
     private val lock = Any()
+    // Register new requests during token writes and serialize registration with session publication.
+    private val publicationLock = Any()
     private val replacementRequests = AtomicInteger()
     private var attempt = 0
     private var pendingRestore: Single<VerifiedSession>? = null
@@ -93,7 +95,7 @@ class SessionService(
     }.subscribeOn(ioScheduler).observeOn(observerScheduler)
 
     fun replace(token: String): Single<VerifiedSession> = Single.defer {
-        val request = replacementRequests.incrementAndGet()
+        val request = synchronized(publicationLock) { replacementRequests.incrementAndGet() }
         startReplacement(token, request).subscribeOn(ioScheduler)
     }.observeOn(observerScheduler)
 
@@ -136,8 +138,11 @@ class SessionService(
             synchronized(lock) {
                 checkCurrentAuthentication(currentAttempt, request)
                 if (persistToken) saveToken(token)
-                VerifiedSession(token, user, client).also {
-                    active.onNext(Some(it))
+                synchronized(publicationLock) {
+                    checkCurrentAuthentication(currentAttempt, request)
+                    VerifiedSession(token, user, client).also {
+                        active.onNext(Some(it))
+                    }
                 }
             }
         }

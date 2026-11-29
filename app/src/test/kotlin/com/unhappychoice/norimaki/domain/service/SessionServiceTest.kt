@@ -165,7 +165,29 @@ class SessionServiceTest : DescribeSpec({
             accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("first")
         }
 
-        it("commits a saved replacement when a newer request arrives during the write and fails") {
+        it("publishes only the newer replacement when it is requested during the earlier write") {
+            val io = TestScheduler()
+            val fixture = SessionFixture(ioScheduler = io)
+            val accounts = fixture.session.changes.test()
+            val latest = TestObserver<VerifiedSession>()
+            fixture.onWrite = {
+                fixture.onWrite = {}
+                fixture.session.replace("first").subscribe(latest)
+            }
+
+            val earlier = fixture.session.replace("second").test()
+            io.triggerActions()
+            fixture.secondVerification.onSuccess(fixture.secondUser)
+            io.triggerActions()
+
+            earlier.assertFailure(IllegalStateException::class.java)
+            latest.assertComplete().assertNoErrors().assertValue { it.token == "first" }
+            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("first")
+            fixture.writtenTokens shouldBe listOf("second", "first")
+            fixture.savedToken shouldBe "first"
+        }
+
+        it("keeps the session empty when a request arriving during the earlier write fails") {
             val io = TestScheduler()
             val failure = IllegalStateException("Rejected token")
             val fixture = SessionFixture(Single.error(failure), ioScheduler = io)
@@ -178,9 +200,9 @@ class SessionServiceTest : DescribeSpec({
             fixture.secondVerification.onSuccess(fixture.secondUser)
             io.triggerActions()
 
-            earlier.assertComplete()
+            earlier.assertFailure(IllegalStateException::class.java)
             latest.assertError(failure)
-            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("second")
+            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe emptyList<String>()
             fixture.session.hasVerifiedSession shouldBe false
             fixture.writtenTokens shouldBe listOf("second")
             fixture.savedToken shouldBe "second"
