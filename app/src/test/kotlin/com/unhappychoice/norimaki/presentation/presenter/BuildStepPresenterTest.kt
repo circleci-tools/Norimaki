@@ -14,6 +14,7 @@ import com.unhappychoice.norimaki.infrastructure.output.OUTPUT_LIMIT_MESSAGE
 import com.unhappychoice.norimaki.infrastructure.output.RawOutputChunk
 import com.unhappychoice.norimaki.presentation.log.LogChunkFormatter
 import com.unhappychoice.norimaki.presentation.view.BuildStepView
+import hu.akarnokd.rxjava3.bridge.RxJavaBridge.toV3Scheduler
 import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
@@ -30,6 +31,7 @@ import org.kodein.di.bind
 import org.kodein.di.singleton
 import java.io.IOException
 import java.util.Date
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import mortar.MortarScope
@@ -60,6 +62,22 @@ class BuildStepPresenterTest : DescribeSpec({
         it("should preserve action order when all downloads succeed") {
             completedActionLogs(listOf("first", "second")) { Observable.just(it) }
                 .map { it.text }.test().assertResult("first", "second")
+        }
+
+        it("preserves the action index when resuming on the delivery scheduler") {
+            val processing = TestScheduler()
+            val delivery = TestScheduler()
+            val observer = completedActionLogs(
+                listOf("first", "second"),
+                completedActions = 1,
+                processing = processing,
+                delivery = delivery
+            ) { Observable.just(it) }.test()
+
+            processing.triggerActions()
+            observer.assertNoValues()
+            delivery.triggerActions()
+            observer.assertResult(ActionLogChunk(LogActionId.Completed(1), "second"))
         }
 
         it("should strip split hyperlink controls independently for each action") {
@@ -223,7 +241,7 @@ class BuildStepPresenterTest : DescribeSpec({
                 every { fetchFinalRawOutput(runningAction, any(), any()) } returns
                     Observable.just(RawOutputChunk("y".toByteArray()))
             }
-            val presenter = BuildStepPresenter().apply {
+            val presenter = BuildStepPresenter(outputProcessingScheduler = Schedulers::trampoline) { output }.apply {
                 di = DI {
                     bind<BuildId>() with singleton { BuildId("github", "owner", "repo", 42) }
                     bind<BuildStepId>() with singleton { BuildStepId(5) }
@@ -323,8 +341,12 @@ class BuildStepPresenterTest : DescribeSpec({
         }
     }
 
-    it("renders buffered final output on restart without fetching again") {
+    it("scans large completed output on a worker and replays buffered output on restart") {
+        val display = TestScheduler()
+        val processing = TestScheduler()
+        val worker = Executors.newSingleThreadExecutor()
         val formatting = TestScheduler()
+        val largeText = "x".repeat(900_000)
         val chunks = PublishSubject.create<String>()
         val firstUrl = "https://circleci.com/first"
         val finalUrl = "https://circleci.com/final"
@@ -340,12 +362,12 @@ class BuildStepPresenterTest : DescribeSpec({
             every { getBuild("github", "owner", "repo", 42) } returns Observable.just(finishedBuild)
         }
         val output = mockk<BuildOutputClient> {
-            every { fetchOutput(firstUrl) } returns Observable.just("first")
+            every { fetchOutput(firstUrl) } returns Observable.just("first\u001B[2K$largeText")
             every { fetchOutput(finalUrl) } returns chunks
         }
         val activity = mockk<MainActivity>()
         val lifecycle = PollingLifecycle(activity).apply { start() }
-        val presenter = BuildStepPresenter({ formatting }) { output }.apply {
+        val presenter = BuildStepPresenter({ formatting }, outputProcessingScheduler = { processing }) { output }.apply {
             di = DI {
                 bind<BuildId>() with singleton { BuildId("github", "owner", "repo", 42) }
                 bind<BuildStepId>() with singleton { BuildStepId(5) }
@@ -359,29 +381,41 @@ class BuildStepPresenterTest : DescribeSpec({
         try {
             RxJavaPlugins.setIoSchedulerHandler { Schedulers.trampoline() }
             RxAndroidPlugins.setInitMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
-            RxAndroidPlugins.setMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
+            RxAndroidPlugins.setMainThreadSchedulerHandler { toV3Scheduler(display) }
 
             scope = presenter.attachToTestScope(view)
+            display.triggerActions()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first")
+            presenter.logLines() shouldBe emptyList()
+
+            worker.submit { processing.triggerActions() }.get(5, SECONDS)
+            display.triggerActions()
+            formatting.triggerActions()
+            presenter.logLines() shouldBe emptyList()
+            display.triggerActions()
+            presenter.logLines() shouldBe listOf("first$largeText")
 
             chunks.onNext(" last")
             chunks.onComplete()
+            worker.submit { processing.triggerActions() }.get(5, SECONDS)
+            display.triggerActions()
             lifecycle.stop()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first")
+            presenter.logLines() shouldBe listOf("first$largeText")
             presenter.logSearchAvailable.value shouldBe false
 
             lifecycle.start()
             presenter.logSearchAvailable.value shouldBe false
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first last")
+            display.triggerActions()
+            presenter.logLines() shouldBe listOf("first$largeText last")
             presenter.logSearchAvailable.value shouldBe true
 
             lifecycle.stop()
             lifecycle.start()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first last")
+            display.triggerActions()
+            presenter.logLines() shouldBe listOf("first$largeText last")
             presenter.logSearchAvailable.value shouldBe true
             verify(exactly = 1) { api.getBuild("github", "owner", "repo", 42) }
             verify(exactly = 1) { output.fetchOutput(firstUrl) }
@@ -389,6 +423,7 @@ class BuildStepPresenterTest : DescribeSpec({
             verify(exactly = 0) { output.fetchRawOutput(any(), any()) }
             verify(exactly = 0) { output.fetchFinalRawOutput(any(), any(), any()) }
         } finally {
+            worker.shutdownNow()
             scope?.destroy()
             RxAndroidPlugins.reset()
             RxJavaPlugins.reset()
@@ -529,9 +564,13 @@ class BuildStepPresenterTest : DescribeSpec({
         }
     }
 
-    it("pauses with the view attached and resumes live and final reads at the saved offsets") {
+    it("decodes large live output on a worker and resumes at the display-committed offsets") {
         val scheduler = TestScheduler()
+        val display = TestScheduler()
+        val processing = TestScheduler()
+        val worker = Executors.newSingleThreadExecutor()
         val formatting = TestScheduler()
+        val largeText = "x".repeat(900_000)
         val activity = mockk<MainActivity>()
         val lifecycle = PollingLifecycle(activity).apply { start() }
         val runningStep = BuildStep("Run tests", listOf(action(5, null)))
@@ -543,17 +582,18 @@ class BuildStepPresenterTest : DescribeSpec({
             every { getBuild("github", "owner", "repo", 42) } answers { Observable.just(current) }
         }
         val actionRef = BuildActionRef(BuildId("github", "owner", "repo", 42), 0, 5)
-        val beforeStop = "\u001B[32mfirst\u001B]8;;https://example.test\u001B".toByteArray()
-        val afterStart = "\\ next\u001B]8;;\u0007".toByteArray()
+        val multibyte = "é".toByteArray()
+        val beforeStop = "\u001B[32mfirst$largeText".toByteArray() + multibyte[0]
+        val afterStart = byteArrayOf(multibyte[1]) + "\u001B]8;;https://example.test\u001B".toByteArray()
         val finalOffset = beforeStop.size.toLong() + afterStart.size
         val output = mockk<BuildOutputClient> {
             every { fetchRawOutput(actionRef, 0L) } returns Observable.just(RawOutputChunk(beforeStop))
             every { fetchRawOutput(actionRef, beforeStop.size.toLong()) } returns Observable.just(RawOutputChunk(afterStart))
             every { fetchRawOutput(actionRef, finalOffset) } returns Observable.just(RawOutputChunk(byteArrayOf()))
             every { fetchFinalRawOutput(actionRef, finalOffset, any()) } returns
-                Observable.just(RawOutputChunk(" done".toByteArray()))
+                Observable.just(RawOutputChunk("\\ next\u001B]8;;\u0007 done".toByteArray()))
         }
-        val presenter = BuildStepPresenter({ formatting }, LogChunkFormatter::format) { output }.apply {
+        val presenter = BuildStepPresenter({ formatting }, LogChunkFormatter::format, { processing }) { output }.apply {
             di = DI {
                 bind<BuildId>() with singleton { BuildId("github", "owner", "repo", 42) }
                 bind<BuildStepId>() with singleton { BuildStepId(5) }
@@ -567,47 +607,73 @@ class BuildStepPresenterTest : DescribeSpec({
             RxJavaPlugins.setComputationSchedulerHandler { scheduler }
             RxJavaPlugins.setIoSchedulerHandler { Schedulers.trampoline() }
             RxAndroidPlugins.setInitMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
-            RxAndroidPlugins.setMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
+            RxAndroidPlugins.setMainThreadSchedulerHandler { toV3Scheduler(display) }
+            fun drainOutput() {
+                display.triggerActions()
+                worker.submit { processing.triggerActions() }.get(5, SECONDS)
+                display.triggerActions()
+            }
+
             scope = presenter.attachToTestScope(view)
+            display.triggerActions()
+            formatting.triggerActions()
+            presenter.logLines() shouldBe emptyList()
+
+            // Cancel after decoding, before display can commit the cursor.
+            worker.submit { processing.triggerActions() }.get(5, SECONDS)
+            lifecycle.stop()
+            display.triggerActions()
+            lifecycle.start()
+            drainOutput()
             presenter.logLines() shouldBe emptyList()
 
             presenter.logSearchAvailable.value shouldBe false
             lifecycle.stop()
             scheduler.advanceTimeBy(30, SECONDS)
-            verify(exactly = 1) { api.getBuild("github", "owner", "repo", 42) }
-            verify(exactly = 1) { output.fetchRawOutput(any(), any()) }
+            verify(exactly = 2) { api.getBuild("github", "owner", "repo", 42) }
+            verify(exactly = 2) { output.fetchRawOutput(actionRef, 0L) }
 
             formatting.triggerActions()
             presenter.logLines() shouldBe emptyList()
 
             lifecycle.start()
+            drainOutput()
             verify(exactly = 1) { output.fetchRawOutput(actionRef, beforeStop.size.toLong()) }
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first next")
-            verify(exactly = 2) { api.getBuild("github", "owner", "repo", 42) }
-            scheduler.advanceTimeBy(1, SECONDS)
-            verify(exactly = 3) { output.fetchRawOutput(any(), any()) }
-            scheduler.advanceTimeBy(4, SECONDS)
+            presenter.logLines() shouldBe emptyList()
+            display.triggerActions()
+            presenter.logLines() shouldBe listOf("first${largeText}é")
             verify(exactly = 3) { api.getBuild("github", "owner", "repo", 42) }
+            scheduler.advanceTimeBy(1, SECONDS)
+            drainOutput()
+            verify(exactly = 4) { output.fetchRawOutput(any(), any()) }
+            repeat(4) {
+                scheduler.advanceTimeBy(1, SECONDS)
+                drainOutput()
+            }
+            verify(exactly = 4) { api.getBuild("github", "owner", "repo", 42) }
 
             lifecycle.stop()
             current = finished
             scheduler.advanceTimeBy(30, SECONDS)
-            verify(exactly = 3) { api.getBuild("github", "owner", "repo", 42) }
-            verify(exactly = 7) { output.fetchRawOutput(any(), any()) }
+            verify(exactly = 4) { api.getBuild("github", "owner", "repo", 42) }
+            verify(exactly = 8) { output.fetchRawOutput(any(), any()) }
             verify(exactly = 0) { output.fetchFinalRawOutput(any(), any(), any()) }
 
             lifecycle.start()
+            drainOutput()
             verify(exactly = 1) { view.showStep(finishedStep) }
             verify(exactly = 1) { output.fetchFinalRawOutput(actionRef, finalOffset, any()) }
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first next done")
+            display.triggerActions()
+            presenter.logLines() shouldBe listOf("first${largeText}é next done")
             presenter.log[0].map { it.color }.distinct() shouldBe listOf(0xFF00F000.toInt())
             presenter.logSearchAvailable.value shouldBe true
             scheduler.advanceTimeBy(30, SECONDS)
-            verify(exactly = 4) { api.getBuild("github", "owner", "repo", 42) }
-            verify(exactly = 7) { output.fetchRawOutput(any(), any()) }
+            verify(exactly = 5) { api.getBuild("github", "owner", "repo", 42) }
+            verify(exactly = 8) { output.fetchRawOutput(any(), any()) }
         } finally {
+            worker.shutdownNow()
             scope?.destroy()
             RxAndroidPlugins.reset()
             RxJavaPlugins.reset()
