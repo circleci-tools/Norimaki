@@ -17,21 +17,36 @@ internal class FlakyTestsClient(
 ) {
     private val client = client.newBuilder().followRedirects(false).build()
 
-    fun fetch(projectId: ProjectId): Observable<List<FlakyTestSummary>> = Observable.fromCallable {
-        val request = Request.Builder().url(projectId.flakyTestsUrl()).header("Circle-Token", token).build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("Flaky tests request failed with HTTP ${response.code}")
-            val body = JsonParser.parseString(response.body.string()).asJsonObject
-            val tests = body.getAsJsonArray("flaky-tests") ?: JsonArray()
-            tests.map { it.asJsonObject }
-                .groupBy { it.testIdentity() }
-                .map { (identity, rows) ->
-                    val occurrences = rows.sumOf { it.get("times-flaked").asInt }
-                    FlakyTestSummary(identity.testName, identity.className, occurrences)
+    fun fetch(projectId: ProjectId): Observable<List<FlakyTestSummary>> =
+        Observable.create<List<FlakyTestSummary>> { emitter ->
+            try {
+                val request = Request.Builder().url(projectId.flakyTestsUrl()).header("Circle-Token", token).build()
+                val call = client.newCall(request)
+                emitter.setCancellable(call::cancel)
+                val summaries = call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Flaky tests request failed with HTTP ${response.code}")
+                    }
+                    parseSummaries(response.body.string())
                 }
-                .sortedByDescending { it.occurrences }
-        }
-    }.subscribeOn(Schedulers.io())
+                emitter.onNext(summaries)
+                emitter.onComplete()
+            } catch (error: Exception) {
+                emitter.tryOnError(error)
+            }
+        }.subscribeOn(Schedulers.io())
+
+    private fun parseSummaries(responseBody: String): List<FlakyTestSummary> {
+        val body = JsonParser.parseString(responseBody).asJsonObject
+        val tests = body.getAsJsonArray("flaky-tests") ?: JsonArray()
+        return tests.map { it.asJsonObject }
+            .groupBy { it.testIdentity() }
+            .map { (identity, rows) ->
+                val occurrences = rows.sumOf { it.get("times-flaked").asInt }
+                FlakyTestSummary(identity.testName, identity.className, occurrences)
+            }
+            .sortedByDescending { it.occurrences }
+    }
 }
 
 internal data class FlakyTestSummary(val testName: String, val className: String?, val occurrences: Int)
