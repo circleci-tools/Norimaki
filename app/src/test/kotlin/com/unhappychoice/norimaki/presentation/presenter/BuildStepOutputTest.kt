@@ -1,5 +1,7 @@
 package com.unhappychoice.norimaki.presentation.presenter
 
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
+import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.infrastructure.output.OUTPUT_LIMIT_MESSAGE
 import com.unhappychoice.norimaki.infrastructure.output.RawOutputChunk
 import io.kotest.core.spec.style.DescribeSpec
@@ -10,25 +12,29 @@ import io.reactivex.subjects.PublishSubject
 import java.util.concurrent.TimeUnit
 
 class BuildStepOutputTest : DescribeSpec({
+    val buildId = BuildId("github", "owner", "repo", 42)
+    val firstAction = BuildActionRef(buildId, 0, 5)
+    val secondAction = BuildActionRef(buildId, 1, 5)
+
     describe("pollActionOutputs()") {
         it("loads both actions while running and appends each final line once") {
             val scheduler = TestScheduler()
             val finished = PublishSubject.create<ActionSnapshot>()
             val logs = mapOf(
-                "first" to listOf("one\n", "one more\n", "one done\n"),
-                "second" to listOf("action two\n", "two more\n", "two done\n")
+                firstAction to listOf("one\n", "one more\n", "one done\n"),
+                secondAction to listOf("action two\n", "two more\n", "two done\n")
             )
             val available = logs.mapValues { (_, lines) -> lines.first() }.toMutableMap()
-            val observer = pollActionOutputs(logs.keys.associateWith { false }, finished, { url, offset ->
-                Observable.just(RawOutputChunk(available.getValue(url).toByteArray().drop(offset.toInt()).toByteArray()))
+            val observer = pollActionOutputs(logs.keys.associateWith { false }, finished, { action, offset ->
+                Observable.just(RawOutputChunk(available.getValue(action).toByteArray().drop(offset.toInt()).toByteArray()))
             }, scheduler).test()
 
             observer.assertValues("one\n", "action two\n").assertNotComplete()
-            logs.forEach { (url, lines) -> available[url] = lines.take(2).joinToString("") }
+            logs.forEach { (action, lines) -> available[action] = lines.take(2).joinToString("") }
             scheduler.advanceTimeBy(1, TimeUnit.SECONDS)
             observer.assertValues("one\n", "action two\n", "one more\n", "two more\n")
 
-            logs.forEach { (url, lines) -> available[url] = lines.joinToString("") }
+            logs.forEach { (action, lines) -> available[action] = lines.joinToString("") }
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
             scheduler.advanceTimeBy(10, TimeUnit.SECONDS)
 
@@ -38,27 +44,27 @@ class BuildStepOutputTest : DescribeSpec({
         it("discovers new actions after all known actions are capped and never reads capped actions again") {
             val scheduler = TestScheduler()
             val finished = PublishSubject.create<ActionSnapshot>()
-            val requests = mutableListOf<Pair<String, Long>>()
-            val observer = pollActionOutputs(mapOf("capped" to false), finished, { url, offset ->
-                requests += url to offset
+            val requests = mutableListOf<Pair<BuildActionRef, Long>>()
+            val observer = pollActionOutputs(mapOf(firstAction to false), finished, { action, offset ->
+                requests += action to offset
                 val chunk = when {
-                    url == "capped" -> RawOutputChunk("prefix".toByteArray(), limitReached = true)
+                    action == firstAction -> RawOutputChunk("prefix".toByteArray(), limitReached = true)
                     offset == 0L -> RawOutputChunk("other".toByteArray())
                     else -> RawOutputChunk(byteArrayOf())
                 }
                 Observable.just(chunk)
-            }, scheduler, fetchFinalOutput = { url, offset ->
-                requests += url to offset
+            }, scheduler, fetchFinalOutput = { action, offset ->
+                requests += action to offset
                 Observable.just(RawOutputChunk(" done".toByteArray()))
             }).test()
 
             observer.assertValues("prefix" + OUTPUT_LIMIT_MESSAGE).assertNotComplete()
-            finished.onNext(ActionSnapshot(mapOf("capped" to false, "other" to false), finished = false))
+            finished.onNext(ActionSnapshot(mapOf(firstAction to false, secondAction to false), finished = false))
             scheduler.advanceTimeBy(2, TimeUnit.SECONDS)
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
 
             observer.assertResult("prefix" + OUTPUT_LIMIT_MESSAGE, "other", " done")
-            requests shouldBe listOf("capped" to 0L, "other" to 0L, "other" to 5L, "other" to 5L)
+            requests shouldBe listOf(firstAction to 0L, secondAction to 0L, secondAction to 5L, secondAction to 5L)
         }
 
         it("skips a caught-up action after resuming and drains it from the saved offset") {
@@ -68,7 +74,7 @@ class BuildStepOutputTest : DescribeSpec({
             val liveOffsets = mutableListOf<Long>()
             val finalOffsets = mutableListOf<Long>()
             val logs = pollActionOutputs(
-                mapOf("action" to true),
+                mapOf(firstAction to true),
                 snapshots,
                 { _, offset ->
                     liveOffsets += offset
@@ -102,12 +108,12 @@ class BuildStepOutputTest : DescribeSpec({
             val finished = PublishSubject.create<ActionSnapshot>()
             val bytes = "é".toByteArray()
             val observer = pollActionOutputs(
-                mapOf("capped" to false, "other" to false),
+                mapOf(firstAction to false, secondAction to false),
                 finished,
                 { _, _ -> Observable.just(RawOutputChunk(byteArrayOf())) },
                 TestScheduler(),
-                fetchFinalOutput = { url, _ ->
-                    val chunk = if (url == "capped") {
+                fetchFinalOutput = { action, _ ->
+                    val chunk = if (action == firstAction) {
                         RawOutputChunk(bytes.copyOf(1), limitReached = true)
                     } else {
                         RawOutputChunk("last line".toByteArray())
@@ -125,36 +131,36 @@ class BuildStepOutputTest : DescribeSpec({
             val finished = PublishSubject.create<ActionSnapshot>()
             val first = "é".toByteArray()
             val second = "あ".toByteArray()
-            val prefixes = mapOf("first" to first.take(1), "second" to second.take(2))
-            val logs = mapOf("first" to first, "second" to second)
-            val finalOffsets = mutableListOf<Pair<String, Long>>()
+            val prefixes = mapOf(firstAction to first.take(1), secondAction to second.take(2))
+            val logs = mapOf(firstAction to first, secondAction to second)
+            val finalOffsets = mutableListOf<Pair<BuildActionRef, Long>>()
 
-            val observer = pollActionOutputs(logs.keys.associateWith { false }, finished, { url, _ ->
-                Observable.just(RawOutputChunk(prefixes.getValue(url).toByteArray()))
-            }, TestScheduler(), fetchFinalOutput = { url, offset ->
-                finalOffsets += url to offset
-                Observable.just(RawOutputChunk(logs.getValue(url).drop(offset.toInt()).toByteArray()))
+            val observer = pollActionOutputs(logs.keys.associateWith { false }, finished, { action, _ ->
+                Observable.just(RawOutputChunk(prefixes.getValue(action).toByteArray()))
+            }, TestScheduler(), fetchFinalOutput = { action, offset ->
+                finalOffsets += action to offset
+                Observable.just(RawOutputChunk(logs.getValue(action).drop(offset.toInt()).toByteArray()))
             }).test()
 
             observer.assertNoValues().assertNotComplete()
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
 
             observer.assertResult("é", "あ")
-            finalOffsets shouldBe listOf("first" to 1L, "second" to 2L)
+            finalOffsets shouldBe listOf(firstAction to 1L, secondAction to 2L)
         }
 
         it("keeps split hyperlink controls local to an action through the final drain") {
             val scheduler = TestScheduler()
             val finished = PublishSubject.create<ActionSnapshot>()
             val chunks = mapOf(
-                "first" to listOf("before \u001B]8;id=", "hidden;https://example.test\u001B", "\\Report\u001B]8;;\u0007"),
-                "second" to listOf("other output\n", "still running\n", "done\n")
+                firstAction to listOf("before \u001B]8;id=", "hidden;https://example.test\u001B", "\\Report\u001B]8;;\u0007"),
+                secondAction to listOf("other output\n", "still running\n", "done\n")
             ).mapValues { (_, parts) -> parts.map { it.toByteArray() } }
             var poll = 0
-            val observer = pollActionOutputs(chunks.keys.associateWith { false }, finished, { url, _ ->
-                Observable.just(RawOutputChunk(chunks.getValue(url)[poll]))
-            }, scheduler, fetchFinalOutput = { url, offset ->
-                val parts = chunks.getValue(url)
+            val observer = pollActionOutputs(chunks.keys.associateWith { false }, finished, { action, _ ->
+                Observable.just(RawOutputChunk(chunks.getValue(action)[poll]))
+            }, scheduler, fetchFinalOutput = { action, offset ->
+                val parts = chunks.getValue(action)
                 offset shouldBe parts.take(2).sumOf { it.size.toLong() }
                 Observable.just(RawOutputChunk(parts.last()))
             }).test()
@@ -170,22 +176,23 @@ class BuildStepOutputTest : DescribeSpec({
 
         it("drains from the latest offset when completion arrives during a read") {
             val finished = PublishSubject.create<ActionSnapshot>()
-            val requestedOffsets = mutableListOf<Pair<String, Long>>()
-            val finalOffsets = mutableListOf<Pair<String, Long>>()
-            val observer = pollActionOutputs(mapOf("first" to false, "second" to false), finished, { url, offset ->
+            val names = mapOf(firstAction to "first", secondAction to "second")
+            val requestedOffsets = mutableListOf<Pair<BuildActionRef, Long>>()
+            val finalOffsets = mutableListOf<Pair<BuildActionRef, Long>>()
+            val observer = pollActionOutputs(mapOf(firstAction to false, secondAction to false), finished, { action, offset ->
                 Observable.fromCallable {
-                    requestedOffsets += url to offset
-                    if (url == "first" && offset == 0L) finished.onNext(ActionSnapshot(emptyMap(), finished = true))
-                    RawOutputChunk("$url\n".toByteArray())
+                    requestedOffsets += action to offset
+                    if (action == firstAction && offset == 0L) finished.onNext(ActionSnapshot(emptyMap(), finished = true))
+                    RawOutputChunk("${names.getValue(action)}\n".toByteArray())
                 }
-            }, TestScheduler(), fetchFinalOutput = { url, offset ->
-                finalOffsets += url to offset
-                Observable.just(RawOutputChunk("$url done\n".toByteArray()))
+            }, TestScheduler(), fetchFinalOutput = { action, offset ->
+                finalOffsets += action to offset
+                Observable.just(RawOutputChunk("${names.getValue(action)} done\n".toByteArray()))
             }).test()
 
             observer.assertResult("first\n", "second\n", "first done\n", "second done\n")
-            requestedOffsets shouldBe listOf("first" to 0L, "second" to 0L)
-            finalOffsets shouldBe listOf("first" to 6L, "second" to 7L)
+            requestedOffsets shouldBe listOf(firstAction to 0L, secondAction to 0L)
+            finalOffsets shouldBe listOf(firstAction to 6L, secondAction to 7L)
         }
 
         it("starts the final read as soon as a slow batch settles") {
@@ -194,7 +201,7 @@ class BuildStepOutputTest : DescribeSpec({
             val log = "abcdefghijklmnopqrstuvwxyz0123456789"
             val requestedOffsets = mutableListOf<Long>()
             val finalOffsets = mutableListOf<Long>()
-            val observer = pollActionOutputs(mapOf("action" to false), finished, { _, offset ->
+            val observer = pollActionOutputs(mapOf(firstAction to false), finished, { _, offset ->
                 requestedOffsets += offset
                 Observable.timer(2_500, TimeUnit.MILLISECONDS, scheduler)
                     .map { RawOutputChunk(log.substring(offset.toInt(), offset.toInt() + 1).toByteArray()) }

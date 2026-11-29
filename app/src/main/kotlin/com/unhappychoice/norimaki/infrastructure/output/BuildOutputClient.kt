@@ -2,6 +2,7 @@ package com.unhappychoice.norimaki.infrastructure.output
 
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
 import com.unhappychoice.norimaki.extension.AnsiEscapeStream
 import io.reactivex.Observable
 import io.reactivex.Scheduler
@@ -50,11 +51,11 @@ class BuildOutputClient(
             }
         }.flatMap { it }
 
-    fun fetchRawOutput(rawOutputUrl: String, offset: Long): Observable<RawOutputChunk> =
-        fetchRawResponse(rawOutputUrl, offset).map { it.chunk }
+    fun fetchRawOutput(action: BuildActionRef, offset: Long): Observable<RawOutputChunk> =
+        fetchRawResponse(action, offset).map { it.chunk }
 
     fun fetchFinalRawOutput(
-        rawOutputUrl: String,
+        action: BuildActionRef,
         offset: Long,
         scheduler: Scheduler = Schedulers.io()
     ): Observable<RawOutputChunk> = Observable.defer {
@@ -62,7 +63,7 @@ class BuildOutputClient(
         var totalLength = offset
         var complete = false
         Observable.defer {
-            fetchRawResponse(rawOutputUrl, nextOffset).map { (chunk, responseLength) ->
+            fetchRawResponse(action, nextOffset).map { (chunk, responseLength) ->
                 totalLength = maxOf(totalLength, responseLength ?: 0L)
                 if (chunk.bytes.isEmpty() && !chunk.limitReached && nextOffset < totalLength) {
                     throw IOException("Raw log response ended before byte $totalLength")
@@ -74,17 +75,27 @@ class BuildOutputClient(
         }.repeatUntil { complete }
     }
 
-    private fun fetchRawResponse(rawOutputUrl: String, offset: Long): Observable<RawOutputResponse> =
+    private fun fetchRawResponse(action: BuildActionRef, offset: Long): Observable<RawOutputResponse> =
         Observable.defer {
-            val url = rawOutputUrl.toHttpUrl()
-            require(url.isCircleCiOrigin()) { "Raw log requests require the CircleCI HTTPS origin" }
             val remaining = (outputByteLimit - offset).coerceAtLeast(0)
             if (remaining == 0L) {
                 Observable.just(RawOutputResponse(RawOutputChunk(ByteArray(0), limitReached = true)))
             } else {
-                fetchRawOutput(url, offset, remaining, 0)
+                fetchRawOutput(rawOutputUrl(action), offset, remaining, 0)
             }
         }.subscribeOn(ioScheduler)
+
+    private fun rawOutputUrl(action: BuildActionRef): HttpUrl = with(action.buildId) {
+        RAW_OUTPUT_BASE.newBuilder()
+            .addPathSegment(vcsType)
+            .addPathSegment(owner)
+            .addPathSegment(repository)
+            .addPathSegment(number.toString())
+            .addPathSegment("output")
+            .addPathSegment(action.index.toString())
+            .addPathSegment(action.step.toString())
+            .build()
+    }
 
     private fun <T : Any> Observable<T>.retryFinalRead(scheduler: Scheduler): Observable<T> =
         retryWhen { errors ->
@@ -197,6 +208,7 @@ class BuildOutputClient(
     }
 
     private companion object {
+        val RAW_OUTPUT_BASE = "https://circleci.com/api/private/output/raw/".toHttpUrl()
         const val FINAL_RETRIES = 2
         const val MAX_RAW_REDIRECTS = 20
         val RAW_REDIRECT_CODES = setOf(300, 301, 302, 303, 307, 308)
