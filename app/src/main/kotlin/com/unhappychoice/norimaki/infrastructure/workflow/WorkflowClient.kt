@@ -20,7 +20,7 @@ class WorkflowClient(
     private val client: OkHttpClient = OkHttpClient.Builder().followRedirects(false).retryOnConnectionFailure(false).build(),
     private val gson: Gson = Gson()
 ) {
-    fun jobs(workflowId: String): Single<List<WorkflowJob>> = Single.create { emitter ->
+    fun jobs(workflowId: String): Single<WorkflowJobs> = Single.create { emitter ->
         val activeCall = AtomicReference<Call>()
         emitter.setCancellable { activeCall.getAndSet(null)?.cancel() }
         try {
@@ -49,19 +49,23 @@ class WorkflowClient(
             execute<Unit>(client.newCall(request)) { }
         }
 
-    private inline fun loadJobs(loadPage: (String?) -> JobsPage): List<WorkflowJob> {
-        val jobs = mutableListOf<WorkflowJob>()
+    private inline fun loadJobs(loadPage: (String?) -> JobsPage): WorkflowJobs {
+        val jobs = linkedMapOf<String, WorkflowJob>()
         val seenTokens = mutableSetOf<String>()
         var pageToken: String? = null
         do {
             val page = loadPage(pageToken)
-            jobs.addAll(page.items)
+            for (job in page.items) {
+                if (job.id in jobs) continue
+                if (jobs.size == MAX_JOBS) return WorkflowJobs(jobs.values.toList(), isPartial = true)
+                jobs[job.id] = job
+            }
             pageToken = page.nextPageToken?.takeIf { it.isNotBlank() }
             if (pageToken != null && !seenTokens.add(pageToken)) {
                 throw IOException("CircleCI repeated a workflow jobs page token")
             }
-        } while (pageToken != null)
-        return jobs.distinctBy { it.id }
+        } while (pageToken != null && seenTokens.size < MAX_PAGES && jobs.size < MAX_JOBS)
+        return WorkflowJobs(jobs.values.toList(), isPartial = pageToken != null)
     }
 
     private fun jobsRequest(workflowId: String, pageToken: String?): Request {
@@ -86,5 +90,10 @@ class WorkflowClient(
         @SerializedName("next_page_token") val nextPageToken: String?
     )
 }
+
+data class WorkflowJobs(val jobs: List<WorkflowJob>, val isPartial: Boolean = false)
+
+private const val MAX_PAGES = 100
+private const val MAX_JOBS = 1000
 
 internal class WorkflowHttpException(val status: Int) : IOException("Workflow request failed with HTTP $status")

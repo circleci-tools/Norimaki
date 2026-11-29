@@ -1,7 +1,6 @@
 package com.unhappychoice.norimaki.infrastructure.workflow
 
 import com.google.gson.JsonSyntaxException
-import com.unhappychoice.norimaki.domain.model.WorkflowJob
 import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
 import io.reactivex.observers.TestObserver
@@ -37,7 +36,9 @@ class WorkflowClientTest : DescribeSpec({
                 }
             }
 
-            val jobs = client.jobs("run").blockingGet()
+            val result = client.jobs("run").blockingGet()
+            val jobs = result.jobs
+            result.isPartial shouldBe false
 
             jobs.map { it.jobNumber } shouldBe listOf(42, null)
             jobs.map { it.pendingApprovalId } shouldBe listOf(null, "request")
@@ -45,6 +46,53 @@ class WorkflowClientTest : DescribeSpec({
             requests.map { it.header("Circle-Token") } shouldBe listOf("personal-token", "personal-token")
             requests.map { it.url.encodedPath } shouldBe List(2) { "/api/v2/workflow/run/job" }
             requests.map { it.url.queryParameter("page-token") } shouldBe listOf(null, "a+/=")
+        }
+
+        it("returns one job within the request budget when hundreds of pages repeat its ID") {
+            var requests = 0
+            val client = workflowClient { request ->
+                requests++
+                val body = if (requests <= 500) {
+                    """{"items":[${jobJson("build", requests)}],"next_page_token":"page-$requests"}"""
+                } else {
+                    """{"items":[]}"""
+                }
+                response(request, 200, body)
+            }
+
+            val result = client.jobs("run").blockingGet()
+
+            requests shouldBe 100
+            result.jobs.single().jobNumber shouldBe 1
+            result.isPartial shouldBe true
+        }
+
+        it("retains at most 1000 unique jobs and reports rows omitted from the terminal page") {
+            listOf(1000, 1001).forEach { count ->
+                val items = ((1..count).map { jobJson("build-$it", it) } + jobJson("build-1", 0))
+                    .joinToString(",")
+                val client = workflowClient { response(it, 200, """{"items":[$items]}""") }
+
+                val result = client.jobs("run").blockingGet()
+
+                result.jobs.map { it.jobNumber } shouldBe (1..1000).toList()
+                result.isPartial shouldBe (count > 1000)
+            }
+        }
+
+        it("stops requesting pages when the retained jobs reach the budget") {
+            var requests = 0
+            val items = (1..1000).joinToString(",") { jobJson("build-$it", it) }
+            val client = workflowClient { request ->
+                requests++
+                response(request, 200, """{"items":[$items],"next_page_token":"next"}""")
+            }
+
+            val result = client.jobs("run").blockingGet()
+
+            requests shouldBe 1
+            result.jobs.size shouldBe 1000
+            result.isPartial shouldBe true
         }
 
         it("cancels the active call and stops pagination when disposed") {
@@ -62,7 +110,7 @@ class WorkflowClientTest : DescribeSpec({
                     response(chain.request(), 200, """{"items":[]}""")
                 }
             }.build()
-            val observer = TestObserver<List<WorkflowJob>>()
+            val observer = TestObserver<WorkflowJobs>()
             val executor = Executors.newSingleThreadExecutor()
 
             try {
@@ -95,7 +143,7 @@ class WorkflowClientTest : DescribeSpec({
                 """.trimIndent())
             }
 
-            client.jobs("run").blockingGet().single().pendingApprovalId shouldBe null
+            client.jobs("run").blockingGet().jobs.single().pendingApprovalId shouldBe null
             requests.size shouldBe 1
         }
 
@@ -145,6 +193,9 @@ class WorkflowClientTest : DescribeSpec({
         }
     }
 })
+
+private fun jobJson(id: String, number: Int) =
+    """{"id":"$id","name":"test","job_number":$number,"status":"success","type":"build"}"""
 
 private fun workflowClient(respond: (Request) -> Response) = WorkflowClient(
     "personal-token",
