@@ -9,6 +9,7 @@ import com.unhappychoice.norimaki.domain.model.WorkflowJob
 import com.unhappychoice.norimaki.domain.service.SessionService
 import com.unhappychoice.norimaki.infrastructure.workflow.WorkflowClient
 import com.unhappychoice.norimaki.infrastructure.workflow.WorkflowHttpException
+import com.unhappychoice.norimaki.infrastructure.workflow.WorkflowJobs
 import com.unhappychoice.norimaki.presentation.screen.APITokenScreen
 import com.unhappychoice.norimaki.presentation.screen.BuildScreen
 import com.unhappychoice.norimaki.presentation.screen.WorkflowScreen
@@ -79,7 +80,10 @@ class WorkflowPresenterTest : DescribeSpec({
     describe("workflow approvals") {
         it("reports a failed initial load and retries on refresh") {
             val client = mockk<WorkflowClient> {
-                every { jobs("run") } returnsMany listOf(Single.error(IOException()), Single.just(listOf(hold)))
+                every { jobs("run") } returnsMany listOf(
+                    Single.error(IOException()),
+                    Single.just(WorkflowJobs(listOf(hold)))
+                )
             }
             val presenter = presenter(client)
             val updates = presenter.updates.test()
@@ -89,8 +93,23 @@ class WorkflowPresenterTest : DescribeSpec({
             updates.values().last() shouldBe WorkflowState(listOf(hold))
         }
 
+        it("publishes partial jobs and clears the partial state after a complete refresh") {
+            val client = mockk<WorkflowClient> {
+                every { jobs("run") } returnsMany listOf(
+                    Single.just(WorkflowJobs(listOf(hold), isPartial = true)),
+                    Single.just(WorkflowJobs(listOf(resolved)))
+                )
+            }
+            val presenter = presenter(client)
+            val updates = presenter.updates.test()
+
+            updates.values().last() shouldBe WorkflowState(listOf(hold), isPartial = true)
+            presenter.refresh()
+            updates.values().last() shouldBe WorkflowState(listOf(resolved))
+        }
+
         it("ignores refresh while loading and rejects approvals missing from the loaded jobs") {
-            val jobs = SingleSubject.create<List<WorkflowJob>>()
+            val jobs = SingleSubject.create<WorkflowJobs>()
             var loads = 0
             val client = mockk<WorkflowClient> {
                 every { jobs("run") } returns jobs.doOnSubscribe { loads++ }
@@ -98,7 +117,7 @@ class WorkflowPresenterTest : DescribeSpec({
             val presenter = presenter(client)
 
             presenter.refresh()
-            jobs.onSuccess(emptyList())
+            jobs.onSuccess(WorkflowJobs(emptyList()))
             presenter.approve(hold)
 
             loads shouldBe 1
@@ -108,7 +127,10 @@ class WorkflowPresenterTest : DescribeSpec({
         it("serializes approval and refreshes the workflow after acceptance") {
             val pending = CompletableSubject.create()
             val client = mockk<WorkflowClient> {
-                every { jobs("run") } returnsMany listOf(Single.just(listOf(hold)), Single.just(listOf(resolved)))
+                every { jobs("run") } returnsMany listOf(
+                    Single.just(WorkflowJobs(listOf(hold))),
+                    Single.just(WorkflowJobs(listOf(resolved)))
+                )
                 every { approve("run", "request") } returns pending
             }
             val presenter = presenter(client)
@@ -129,10 +151,12 @@ class WorkflowPresenterTest : DescribeSpec({
         it("retains an accepted approval when the workflow screen is recreated during refresh") {
             val session = testSession(mockk())
             val post = CompletableSubject.create()
-            val delayedRefresh = SingleSubject.create<List<WorkflowJob>>()
+            val delayedRefresh = SingleSubject.create<WorkflowJobs>()
             val client = mockk<WorkflowClient> {
                 every { jobs("run") } returnsMany listOf(
-                    Single.just(listOf(hold)), delayedRefresh, Single.just(listOf(hold))
+                    Single.just(WorkflowJobs(listOf(hold))),
+                    delayedRefresh,
+                    Single.just(WorkflowJobs(listOf(hold)))
                 )
                 every { approve("run", "request") } returnsMany listOf(post, Completable.complete())
             }
@@ -151,7 +175,7 @@ class WorkflowPresenterTest : DescribeSpec({
             scope?.destroy()
             delayedRefresh.hasObservers() shouldBe false
             val recreated = presenter(client, session = session)
-            delayedRefresh.onSuccess(listOf(resolved))
+            delayedRefresh.onSuccess(WorkflowJobs(listOf(resolved)))
 
             recreated.updates.test().values().last() shouldBe WorkflowState(
                 listOf(hold), message = R.string.workflow_approval_submitted
@@ -174,7 +198,7 @@ class WorkflowPresenterTest : DescribeSpec({
             val session = testSession(mockk())
             val post = CompletableSubject.create()
             val client = mockk<WorkflowClient> {
-                every { jobs("run") } returns Single.just(listOf(hold))
+                every { jobs("run") } returns Single.just(WorkflowJobs(listOf(hold)))
                 every { approve("run", "request") } returns post
             }
             val view = mockk<WorkflowView>()
@@ -199,7 +223,7 @@ class WorkflowPresenterTest : DescribeSpec({
         it("releases retained approval state once an unapproved workflow screen closes") {
             val session = testSession(mockk())
             val client = mockk<WorkflowClient> {
-                every { jobs(any()) } returns Single.just(listOf(hold))
+                every { jobs(any()) } returns Single.just(WorkflowJobs(listOf(hold)))
             }
             val verified = session.restore().blockingGet()
 
@@ -225,9 +249,9 @@ class WorkflowPresenterTest : DescribeSpec({
         it("retries a failed refresh without resubmitting an accepted approval") {
             val client = mockk<WorkflowClient> {
                 every { jobs("run") } returnsMany listOf(
-                    Single.just(listOf(hold)),
+                    Single.just(WorkflowJobs(listOf(hold))),
                     Single.error(IOException()),
-                    Single.just(listOf(resolved))
+                    Single.just(WorkflowJobs(listOf(resolved)))
                 )
                 every { approve("run", "request") } returns Completable.complete()
             }
@@ -252,7 +276,7 @@ class WorkflowPresenterTest : DescribeSpec({
         it("clears held jobs and blocks requests when the verified session changes") {
             val session = testSession(mockk())
             val client = mockk<WorkflowClient> {
-                every { jobs("run") } returns Single.just(listOf(hold))
+                every { jobs("run") } returns Single.just(WorkflowJobs(listOf(hold)))
             }
             val presenter = presenter(client, session = session)
             val updates = presenter.updates.test()
@@ -270,7 +294,10 @@ class WorkflowPresenterTest : DescribeSpec({
 
         it("keeps the held job actionable when approval and refresh both fail") {
             val client = mockk<WorkflowClient> {
-                every { jobs("run") } returnsMany listOf(Single.just(listOf(hold)), Single.error(IOException()))
+                every { jobs("run") } returnsMany listOf(
+                    Single.just(WorkflowJobs(listOf(hold))),
+                    Single.error(IOException())
+                )
                 every { approve("run", "request") } returns Completable.error(IOException())
             }
             val presenter = presenter(client)
@@ -287,9 +314,9 @@ class WorkflowPresenterTest : DescribeSpec({
         it("reconciles a resolved hold on manual refresh after the automatic refresh fails") {
             val client = mockk<WorkflowClient> {
                 every { jobs("run") } returnsMany listOf(
-                    Single.just(listOf(hold)),
+                    Single.just(WorkflowJobs(listOf(hold))),
                     Single.error(IOException()),
-                    Single.just(listOf(resolved))
+                    Single.just(WorkflowJobs(listOf(resolved)))
                 )
                 every { approve("run", "request") } returns Completable.error(WorkflowHttpException(400))
             }
@@ -310,6 +337,29 @@ class WorkflowPresenterTest : DescribeSpec({
         }
 
         listOf(
+            Triple("the target job is missing", listOf(resolved.copy(id = "other")), R.string.workflow_approval_error),
+            Triple("the target job is still held", listOf(hold), R.string.workflow_approval_error),
+            Triple("the target job is resolved", listOf(resolved), R.string.workflow_approval_resolved)
+        ).forEach { (scenario, latestJobs, message) ->
+            it("reconciles an approval failure when $scenario in a partial refresh") {
+                val client = mockk<WorkflowClient> {
+                    every { jobs("run") } returnsMany listOf(
+                        Single.just(WorkflowJobs(listOf(hold))),
+                        Single.just(WorkflowJobs(latestJobs, isPartial = true))
+                    )
+                    every { approve("run", "request") } returns Completable.error(WorkflowHttpException(400))
+                }
+                val presenter = presenter(client)
+
+                presenter.approve(hold)
+
+                presenter.updates.test().values().last() shouldBe WorkflowState(
+                    latestJobs, message = message, isPartial = true
+                )
+            }
+        }
+
+        listOf(
             Triple(401, hold, R.string.workflow_approval_permission),
             Triple(403, hold, R.string.workflow_approval_permission),
             Triple(400, resolved, R.string.workflow_approval_resolved),
@@ -317,7 +367,10 @@ class WorkflowPresenterTest : DescribeSpec({
         ).forEach { (status, latestJob, message) ->
             it("refreshes and reports HTTP $status with job status ${latestJob.status}") {
                 val client = mockk<WorkflowClient> {
-                    every { jobs("run") } returnsMany listOf(Single.just(listOf(hold)), Single.just(listOf(latestJob)))
+                    every { jobs("run") } returnsMany listOf(
+                        Single.just(WorkflowJobs(listOf(hold))),
+                        Single.just(WorkflowJobs(listOf(latestJob)))
+                    )
                     every { approve("run", "request") } returns Completable.error(WorkflowHttpException(status))
                 }
                 val presenter = presenter(client)
@@ -333,7 +386,7 @@ class WorkflowPresenterTest : DescribeSpec({
     it("opens build details only for numbered jobs with an active session") {
         val activity = mockk<MainActivity>()
         val session = testSession(mockk())
-        val jobs = SingleSubject.create<List<WorkflowJob>>()
+        val jobs = SingleSubject.create<WorkflowJobs>()
         val presenter = presenter(
             mockk { every { jobs("run") } returns jobs },
             activity = activity,
@@ -348,7 +401,7 @@ class WorkflowPresenterTest : DescribeSpec({
             presenter.openBuild(job)
             verify(exactly = 0) { flow.set(any()) }
 
-            jobs.onSuccess(emptyList())
+            jobs.onSuccess(WorkflowJobs(emptyList()))
             presenter.openBuild(hold)
             presenter.openBuild(job)
             session.replace("replacement-token").test().assertComplete()
@@ -364,7 +417,7 @@ class WorkflowPresenterTest : DescribeSpec({
     it("opens the token screen to change credentials") {
         val activity = mockk<MainActivity>()
         val presenter = presenter(
-            mockk { every { jobs("run") } returns Single.just(emptyList()) },
+            mockk { every { jobs("run") } returns Single.just(WorkflowJobs(emptyList())) },
             activity = activity
         )
         val flow = mockk<Flow>(relaxed = true)
