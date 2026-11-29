@@ -324,7 +324,7 @@ class BuildStepViewTest {
     fun findsHyperlinkLabelsAndIgnoresSplitOsc8TargetsAndParameters() {
         assertSearchOmitsHyperlinkControls { chunks ->
             completedActionLogs(listOf("action")) { Observable.fromIterable(chunks) }
-                .toList().blockingGet()
+                .map { it.text }.toList().blockingGet()
         }
     }
 
@@ -347,7 +347,7 @@ class BuildStepViewTest {
             output.assertNotComplete()
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
             output.assertComplete().assertNoErrors()
-            output.values()
+            output.values().map { it.text }
         }
     }
 
