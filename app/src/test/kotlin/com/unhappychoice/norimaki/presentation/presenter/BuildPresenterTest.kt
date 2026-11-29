@@ -241,7 +241,7 @@ class BuildPresenterTest : DescribeSpec({
             verify(exactly = 0) { api.retryBuild(any(), any(), any(), any()) }
         }
 
-        it("should block duplicate submissions, report retry failure, and allow another rebuild") {
+        it("should block duplicate submissions and allow retrying a failed plain rebuild without clearing cache") {
             presenter.rebuild()
             presenter.rebuild()
             presenter.rebuildWithoutCache()
@@ -252,10 +252,12 @@ class BuildPresenterTest : DescribeSpec({
             retry.onError(IllegalStateException("Retry failed"))
             presenter.rebuildFailed.value shouldBe true
 
-            presenter.rebuildWithoutCache()
+            retry = PublishSubject.create()
+            presenter.rebuild()
             presenter.rebuildFailed.value shouldBe false
 
-            verify(exactly = 1) { api.deleteCache(any(), any(), any()) }
+            verify(exactly = 2) { api.retryBuild(any(), any(), any(), any()) }
+            verify(exactly = 0) { api.deleteCache(any(), any(), any()) }
         }
 
         it("should ignore both actions during cache deletion and the following retry") {
@@ -275,15 +277,19 @@ class BuildPresenterTest : DescribeSpec({
             verify(exactly = 1) { api.retryBuild(any(), any(), any(), any()) }
         }
 
-        it("should report cache deletion failure and allow another rebuild") {
+        it("should report cache deletion failure and allow retrying the cache-clearing rebuild") {
             presenter.rebuildWithoutCache()
             deleteCache.onError(IllegalStateException("Cache deletion failed"))
             presenter.rebuildFailed.value shouldBe true
             verify(exactly = 0) { api.retryBuild(any(), any(), any(), any()) }
 
-            presenter.rebuild()
+            deleteCache = PublishSubject.create()
+            presenter.rebuildWithoutCache()
             presenter.rebuildFailed.value shouldBe false
 
+            verify(exactly = 2) { api.deleteCache(any(), any(), any()) }
+            verify(exactly = 0) { api.retryBuild(any(), any(), any(), any()) }
+            deleteCache.onNext(Unit)
             verify(exactly = 1) { api.retryBuild(any(), any(), any(), any()) }
         }
 
