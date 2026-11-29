@@ -44,6 +44,12 @@ page failed; tap **Retry** to fetch it again. The second means some pages loaded
 did not — tapping **Retry** resumes from the next page instead of starting over, and the results
 already shown remain visible.
 
+### "Test results are incomplete. The display limit was reached."
+
+Norimaki stops loading when a response is too large, it reaches a pagination limit, or it reaches
+the limit on how much failure data it can keep. Any failures already collected remain visible.
+The screen offers **Retry** only when a page fails to load.
+
 ### "No test results are available for this job."
 
 CircleCI has no recorded test results for that job (for example, the job did not run a test

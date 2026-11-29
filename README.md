@@ -16,6 +16,7 @@ Norimaki is a [CircleCI](https://circleci.com) client for Android.
 - Browse recent builds across projects or view builds for a specific project.
 - Inspect build steps, read their logs, and see other jobs in the same workflow.
 - Rebuild from the build details screen, with an option to clear the cache first.
+- Cancel a running build from the build details screen.
 
 ## Installation
 
@@ -90,3 +91,7 @@ Logo, app icons are designed by [Carlos Liu](https://github.com/morita7453)
 ## Screenshot
 
 <img src="app/src/main/play/listings/en-US/graphics/phone-screenshots/328936894989412098.png" alt="Norimaki showing a list of CircleCI builds on Android" width="300">
+
+## License
+
+Norimaki is licensed under the [Apache License 2.0](LICENSE).
