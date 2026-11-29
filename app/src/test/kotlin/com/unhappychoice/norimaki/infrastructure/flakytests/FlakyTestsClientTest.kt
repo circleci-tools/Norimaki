@@ -48,8 +48,8 @@ class FlakyTestsClientTest : DescribeSpec({
 
             client.fetch(projectId).test().awaitDone(5, SECONDS).assertResult(
                 listOf(
-                    FlakyTestSummary("testA", "ExampleTest", 7),
-                    FlakyTestSummary("testA", "ExampleTest", 5),
+                    FlakyTestSummary("testA", "ExampleTest", 7, "integration/example.kt"),
+                    FlakyTestSummary("testA", "ExampleTest", 5, "unit/example.kt"),
                     FlakyTestSummary("testA", "ExampleTest", 4)
                 )
             )
