@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import com.github.unhappychoice.circleci.CircleCIAPIClientV1_1
 import com.github.unhappychoice.circleci.v1.response.User
 import com.unhappychoice.norimaki.domain.service.SessionService
+import com.unhappychoice.norimaki.domain.service.TokenSaveException
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
@@ -17,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.File
 import java.io.IOException
 import java.security.UnrecoverableKeyException
 
@@ -69,7 +71,7 @@ class APITokenPreferenceTest {
 
             verification.onSuccess(mockk())
 
-            signIn.assertError(failure).assertNoValues()
+            signIn.assertError { it is TokenSaveException && it.cause === failure }.assertNoValues()
             assertFalse(session.hasVerifiedSession)
             assertEquals(previous, preferences.all)
         }
@@ -93,9 +95,28 @@ class APITokenPreferenceTest {
         }
         val session = sessionUsing(APITokenPreference(preferences) { key })
 
-        session.replace("unsaved-token").test().assertError(IOException::class.java)
+        session.replace("unsaved-token").test().assertError { it is TokenSaveException && it.cause is IOException }
 
         session.restore().test().assertComplete().assertValue { it.token == "previous-token" }
+    }
+
+    @Test
+    fun restoresAnEncryptedReplacementFromDiskWithAFreshSession() {
+        val application = RuntimeEnvironment.getApplication()
+        val preferences = application.getSharedPreferences("original-token-store", 0)
+        val key = generateAesKey()
+        val preference = APITokenPreference(preferences) { key }.apply { token = "saved-token" }
+        val session = sessionUsing(preference)
+        assertEquals("saved-token", session.restore().blockingGet().token)
+
+        assertEquals("replacement-token", session.replace("replacement-token").blockingGet().token)
+        assertNotEquals("replacement-token", preferences.getString(TOKEN_KEY, null))
+
+        val directory = File(application.dataDir, "shared_prefs")
+        File(directory, "original-token-store.xml").copyTo(File(directory, "restarted-token-store.xml"))
+        val reloaded = application.getSharedPreferences("restarted-token-store", 0)
+        val restarted = sessionUsing(APITokenPreference(reloaded) { key })
+        assertEquals("replacement-token", restarted.restore().blockingGet().token)
     }
 
     private fun sessionUsing(
