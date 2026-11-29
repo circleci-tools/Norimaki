@@ -1,5 +1,7 @@
 package com.unhappychoice.norimaki.infrastructure.output
 
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
+import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.extension.polling
 import com.unhappychoice.norimaki.presentation.presenter.ActionSnapshot
 import com.unhappychoice.norimaki.presentation.presenter.pollActionOutputs
@@ -27,8 +29,12 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 
+private val action = BuildActionRef(BuildId("bitbucket", "owner", "repo", 73), 2, 9)
+
 class BuildOutputClientTest : DescribeSpec({
     val url = "https://circleci.com/log"
+    val rawPath = "/api/private/output/raw/bitbucket/owner/repo/73/output/2/9"
+    val rawUrl = "https://circleci.com$rawPath"
     val offset = 42L
 
     listOf(true, false).forEach { declaredLength ->
@@ -53,7 +59,7 @@ class BuildOutputClientTest : DescribeSpec({
                     response(request, 206, contentRange = "bytes 3-13/*").newBuilder().body(pending.next()).build()
                 }
 
-                listOf(client.fetchRawOutput(url, 3), client.fetchFinalRawOutput(url, 3, TestScheduler()))
+                listOf(client.fetchRawOutput(action, 3), client.fetchFinalRawOutput(action, 3, TestScheduler()))
                     .forEach { output ->
                         output.test()
                             .assertValue { it.bytes.decodeToString() == "é" && it.limitReached }
@@ -63,7 +69,7 @@ class BuildOutputClientTest : DescribeSpec({
                     body.bytesRead shouldBe 2L
                     body.closed shouldBe true
                 }
-                client.fetchRawOutput(url, 5).test()
+                client.fetchRawOutput(action, 5).test()
                     .assertValue { it.bytes.isEmpty() && it.limitReached }
                     .assertComplete().assertNoErrors()
             }
@@ -74,7 +80,7 @@ class BuildOutputClientTest : DescribeSpec({
                     response(request, 200).newBuilder().body(body).build()
                 }
 
-                client.fetchRawOutput(url, 3).test()
+                client.fetchRawOutput(action, 3).test()
                     .assertValue { it.bytes.decodeToString() == "log" && it.limitReached }
                     .assertComplete().assertNoErrors()
                 body.bytesRead shouldBe 6L
@@ -90,7 +96,7 @@ class BuildOutputClientTest : DescribeSpec({
                 }
 
                 client.fetchOutput(url).test().assertResult("onetwo")
-                client.fetchRawOutput(url, 0).test()
+                client.fetchRawOutput(action, 0).test()
                     .assertValue { it.bytes.decodeToString() == "live" && !it.limitReached }
                     .assertComplete().assertNoErrors()
             }
@@ -187,8 +193,8 @@ class BuildOutputClientTest : DescribeSpec({
                         else -> error("Unexpected range: $range")
                     }
                 }
-                val observer = pollActionOutputs(mapOf(url to false), finished, client::fetchRawOutput, scheduler) { outputUrl, start ->
-                    client.fetchFinalRawOutput(outputUrl, start, scheduler)
+                val observer = pollActionOutputs(mapOf(action to false), finished, client::fetchRawOutput, scheduler) { actionRef, start ->
+                    client.fetchFinalRawOutput(actionRef, start, scheduler)
                 }.test()
 
                 observer.assertValues(live).assertNotComplete()
@@ -218,7 +224,7 @@ class BuildOutputClientTest : DescribeSpec({
                         else -> throw IOException("Connection lost")
                     }
                 }
-                val observer = client.fetchFinalRawOutput(url, offset, scheduler).map { String(it.bytes) }.test()
+                val observer = client.fetchFinalRawOutput(action, offset, scheduler).map { String(it.bytes) }.test()
 
                 observer.assertEmpty()
                 scheduler.advanceTimeBy(5, SECONDS)
@@ -236,7 +242,7 @@ class BuildOutputClientTest : DescribeSpec({
                 val body = if (ranges.size == 1) "lo" else "log"
                 response(request, 206, body, "bytes 42-44/45")
             }
-            val observer = client.fetchFinalRawOutput(url, offset, scheduler)
+            val observer = client.fetchFinalRawOutput(action, offset, scheduler)
                 .map { it.bytes.decodeToString() }.test()
 
             observer.assertEmpty()
@@ -255,7 +261,7 @@ class BuildOutputClientTest : DescribeSpec({
                 requests += 1
                 response(request, 503)
             }
-            val observer = client.fetchFinalRawOutput(url, offset, scheduler).test()
+            val observer = client.fetchFinalRawOutput(action, offset, scheduler).test()
 
             scheduler.advanceTimeBy(5, SECONDS)
 
@@ -266,14 +272,14 @@ class BuildOutputClientTest : DescribeSpec({
         it("should report a permanent HTTP failure immediately") {
             val client = outputClient { response(it, 403) }
 
-            client.fetchFinalRawOutput(url, offset, TestScheduler()).test()
+            client.fetchFinalRawOutput(action, offset, TestScheduler()).test()
                 .assertFailure(RawOutputHttpException::class.java)
         }
 
         it("should accept an empty successful response") {
             val client = outputClient { response(it, 204) }
 
-            client.fetchFinalRawOutput(url, offset, TestScheduler()).map { it.bytes.size }.test().assertResult(0)
+            client.fetchFinalRawOutput(action, offset, TestScheduler()).map { it.bytes.size }.test().assertResult(0)
         }
 
         it("should accept a range response confirming that the entire log was already read") {
@@ -281,7 +287,7 @@ class BuildOutputClientTest : DescribeSpec({
                 response(it, 416).newBuilder().header("Content-Range", "bytes */42").build()
             }
 
-            client.fetchFinalRawOutput(url, offset, TestScheduler()).map { it.bytes.size }.test().assertResult(0)
+            client.fetchFinalRawOutput(action, offset, TestScheduler()).map { it.bytes.size }.test().assertResult(0)
         }
     }
 
@@ -289,26 +295,31 @@ class BuildOutputClientTest : DescribeSpec({
         it("returns no new bytes when a full response ends before the requested offset") {
             val client = outputClient { response(it, 200, "short") }
 
-            client.fetchRawOutput(url, offset).test()
+            client.fetchRawOutput(action, offset).test()
                 .assertValue { it.bytes.isEmpty() && !it.limitReached }
                 .assertComplete().assertNoErrors()
         }
 
-        it("should send a token and range to CircleCI and return the partial response") {
+        it("builds the raw endpoint and sends the token and range for the action") {
             val client = outputClient { request ->
+                request.url.toString() shouldBe rawUrl
                 request.header("Circle-Token") shouldBe "token"
                 request.header("Range") shouldBe "bytes=42-"
                 response(request, 206, "log", "bytes 42-44/45")
             }
 
-            client.fetchRawOutput(url, offset).map { it.bytes.decodeToString() }.test().assertResult("log")
+            client.fetchRawOutput(action, offset).map { it.bytes.decodeToString() }.test().assertResult("log")
         }
 
-        it("should reject an untrusted initial URL before making a request") {
-            val client = outputClient { error("Unexpected raw log request") }
+        it("encodes project coordinates as separate path segments") {
+            val client = outputClient { request ->
+                request.url.toString() shouldBe
+                    "https://circleci.com/api/private/output/raw/github/team%2Fother/repo%3Fname%23test/73/output/2/9"
+                response(request, 200)
+            }
+            val projectAction = action.copy(buildId = BuildId("github", "team/other", "repo?name#test", 73))
 
-            client.fetchRawOutput("https://example.com/log", offset).test()
-                .assertFailure(IllegalArgumentException::class.java)
+            client.fetchRawOutput(projectAction, 0).test().assertComplete().assertNoErrors()
         }
 
         it("should append only new bytes when the server returns full logs") {
@@ -319,7 +330,7 @@ class BuildOutputClientTest : DescribeSpec({
                 val body = if (ranges.size == 1) "abc" else "abcdef"
                 response(request, 200, body)
             }
-            val observer = pollActionOutputs(mapOf(url to false), Observable.never(), client::fetchRawOutput, scheduler).test()
+            val observer = pollActionOutputs(mapOf(action to false), Observable.never(), client::fetchRawOutput, scheduler).test()
 
             try {
                 scheduler.advanceTimeBy(2, SECONDS)
@@ -334,7 +345,7 @@ class BuildOutputClientTest : DescribeSpec({
         it("should interpret the full response offset as bytes") {
             val client = outputClient { response(it, 200, "猫log") }
 
-            client.fetchRawOutput(url, 3L).map { it.bytes.decodeToString() }.test().assertResult("log")
+            client.fetchRawOutput(action, 3L).map { it.bytes.decodeToString() }.test().assertResult("log")
         }
 
         listOf(
@@ -344,7 +355,7 @@ class BuildOutputClientTest : DescribeSpec({
             it("should reject a partial response with Content-Range ${range ?: "missing"}") {
                 val client = outputClient { response(it, 206, "log", range) }
 
-                client.fetchRawOutput(url, offset).test().assertFailure(IOException::class.java)
+                client.fetchRawOutput(action, offset).test().assertFailure(IOException::class.java)
             }
         }
 
@@ -359,15 +370,15 @@ class BuildOutputClientTest : DescribeSpec({
             val client = outputClient(44) { request ->
                 requests.add(request)
                 when (request.url.encodedPath) {
-                    "/log" -> redirect(request, "/next")
+                    rawPath -> redirect(request, "/next")
                     else -> response(request, 206, "log", "bytes 42-44/45")
                 }
             }
 
-            client.fetchRawOutput(url, offset).test()
+            client.fetchRawOutput(action, offset).test()
                 .assertValue { it.bytes.decodeToString() == "lo" && it.limitReached }
                 .assertComplete().assertNoErrors()
-            requests.map { it.url.toString() } shouldBe listOf(url, "https://circleci.com/next")
+            requests.map { it.url.toString() } shouldBe listOf(rawUrl, "https://circleci.com/next")
             requests.map { it.header("Circle-Token") } shouldBe listOf("token", "token")
             requests.map { it.header("Range") } shouldBe listOf("bytes=42-", "bytes=42-")
         }
@@ -379,14 +390,14 @@ class BuildOutputClientTest : DescribeSpec({
                 redirect(request, "/log")
             }
 
-            client.fetchRawOutput(url, offset).test().assertFailure(RawOutputHttpException::class.java)
+            client.fetchRawOutput(action, offset).test().assertFailure(RawOutputHttpException::class.java)
             requests shouldBe 21
         }
 
         it("should reject a redirect with no Location header") {
             val client = outputClient { response(it, 302) }
 
-            client.fetchRawOutput(url, offset).test().assertFailure(RawOutputHttpException::class.java)
+            client.fetchRawOutput(action, offset).test().assertFailure(RawOutputHttpException::class.java)
         }
 
         listOf("https://example.com/log", "http://circleci.com/log", "https://circleci.com:8443/log").forEach { target ->
@@ -398,12 +409,12 @@ class BuildOutputClientTest : DescribeSpec({
                 }
                 val scheduler = TestScheduler()
 
-                client.fetchRawOutput(url, offset).test().assertFailure(RawOutputHttpException::class.java)
-                client.fetchFinalRawOutput(url, offset, scheduler).test()
+                client.fetchRawOutput(action, offset).test().assertFailure(RawOutputHttpException::class.java)
+                client.fetchFinalRawOutput(action, offset, scheduler).test()
                     .assertFailure(RawOutputHttpException::class.java)
                 scheduler.advanceTimeBy(5, SECONDS)
 
-                requests.map { it.url.toString() } shouldBe listOf(url, url)
+                requests.map { it.url.toString() } shouldBe listOf(rawUrl, rawUrl)
             }
         }
     }
@@ -440,11 +451,10 @@ private fun verifyRawOutputPolling() {
     val client = BuildOutputClient("token", httpClient, ioScheduler)
     val finished = PublishSubject.create<Unit>()
     var offset = 0L
-    val url = "https://circleci.com/raw-output"
-    val fetch = { client.fetchRawOutput(url, offset) }
+    val fetch = { client.fetchRawOutput(action, offset) }
     val observer = polling(5, SECONDS, timer, fetch)
         .takeUntil(finished)
-        .concatWith(Observable.defer { client.fetchFinalRawOutput(url, offset, timer) })
+        .concatWith(Observable.defer { client.fetchFinalRawOutput(action, offset, timer) })
         .doOnNext { offset += it.bytes.size }
         .test()
 
