@@ -123,7 +123,10 @@ class BuildStepPresenter internal constructor(
             } else {
                 runningOutput(build, step, client, outputClient, progress.raw, display)
             }
-            output.doOnComplete { progress.fetchComplete = true }
+            output
+                .map { chunk -> chunk.copy(text = progress.budget.accept(chunk.text)) }
+                .takeUntil { _: ActionLogChunk -> progress.budget.exhausted }
+                .doOnComplete { progress.fetchComplete = true }
         }
         .doOnNext { progress.pending.addLast(it) }
 
@@ -250,6 +253,7 @@ private class StepOutputProgress {
     var renderComplete = false
     var completedActions = 0
     val raw = RawOutputProgress()
+    val budget = StepLogBudget()
 }
 
 internal class RawOutputProgress {
