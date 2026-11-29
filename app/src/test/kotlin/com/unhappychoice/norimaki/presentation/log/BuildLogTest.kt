@@ -35,6 +35,24 @@ class BuildLogTest : DescribeSpec({
             subscription.dispose()
         }
 
+        it("updates an earlier partial line and the trailing row without mutating a search snapshot") {
+            val log = BuildLog()
+            val updates = log.changes.test()
+            val first = LogActionId.Completed(0)
+            val second = LogActionId.Completed(1)
+            val formatter = LogChunkFormatter()
+            log.append(formatter.format("first "), first)
+            log.append(formatter.format("second\n"), second)
+            val snapshot = log.snapshot()
+
+            log.append(formatter.format("done\nnext"), first)
+
+            snapshot.map { line -> line.joinToString("") { it.text } } shouldBe listOf("first ", "second", "")
+            log.snapshot().map { line -> line.joinToString("") { it.text } } shouldBe
+                listOf("first done", "second", "next")
+            updates.values().last() shouldBe LogUpdate(0, 3, 0, filledTrailingLine = 2)
+        }
+
         it("renders only new spans as chunks repeatedly extend the same line") {
             val source = PublishSubject.create<String>()
             val log = BuildLog()

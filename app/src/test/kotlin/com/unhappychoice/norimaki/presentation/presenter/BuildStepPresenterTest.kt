@@ -13,8 +13,11 @@ import com.unhappychoice.norimaki.infrastructure.output.BuildOutputClient
 import com.unhappychoice.norimaki.infrastructure.output.DEFAULT_OUTPUT_BYTE_LIMIT
 import com.unhappychoice.norimaki.infrastructure.output.OUTPUT_LIMIT_MESSAGE
 import com.unhappychoice.norimaki.infrastructure.output.RawOutputChunk
+import com.unhappychoice.norimaki.presentation.log.LogActionId
 import com.unhappychoice.norimaki.presentation.log.LogChunkFormatter
+import com.unhappychoice.norimaki.presentation.log.LogMatch
 import com.unhappychoice.norimaki.presentation.view.BuildStepView
+import com.unhappychoice.norimaki.presentation.view.LogMatchIndex
 import hu.akarnokd.rxjava3.bridge.RxJavaBridge.toV3Scheduler
 import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
@@ -328,9 +331,9 @@ class BuildStepPresenterTest : DescribeSpec({
             scheduler.triggerActions()
             presenter.logLines() shouldBe listOf("first")
             scheduler.advanceTimeTo(6, SECONDS)
-            presenter.logLines() shouldBe listOf("first second")
+            presenter.logLines() shouldBe listOf("first", " second")
             scheduler.advanceTimeTo(10, SECONDS)
-            presenter.logLines() shouldBe listOf("first second done third")
+            presenter.logLines() shouldBe listOf("first done", " second", " third")
             presenter.logSearchAvailable.value shouldBe true
             presenter.logLoadFailed.value shouldBe false
             verify(exactly = 1) { view.showStep(initialStep) }
@@ -350,7 +353,7 @@ class BuildStepPresenterTest : DescribeSpec({
         val largeText = "x".repeat(900_000)
         val first = "first$largeText"
         val second = "b".repeat(900 * 1024)
-        val expected = (first + second.take(DEFAULT_OUTPUT_BYTE_LIMIT - first.length) +
+        val expected = listOf(first) + (second.take(DEFAULT_OUTPUT_BYTE_LIMIT - first.length) +
             STEP_OUTPUT_LIMIT_MESSAGE).split('\n')
         val chunks = PublishSubject.create<String>()
         val firstUrl = "https://circleci.com/first"
@@ -740,7 +743,7 @@ class BuildStepPresenterTest : DescribeSpec({
             lifecycle.stop()
             lifecycle.start()
             scheduler.triggerActions()
-            val expected = (first + second + STEP_OUTPUT_LIMIT_MESSAGE).split('\n')
+            val expected = listOf(first) + (second + STEP_OUTPUT_LIMIT_MESSAGE).split('\n')
             presenter.logLines() shouldBe expected
             presenter.logSearchAvailable.value shouldBe true
 
@@ -758,18 +761,22 @@ class BuildStepPresenterTest : DescribeSpec({
         }
     }
 
-    it("restores each live action's color when replaying pending chunks") {
+    it("keeps interleaved live lines searchable when replaying pending chunks") {
         val scheduler = TestScheduler()
         val formatting = TestScheduler()
         val activity = mockk<MainActivity>()
         val lifecycle = PollingLifecycle(activity).apply { start() }
         val runningStep = BuildStep("Run tests", listOf(action(5, null), action(5, null, 1)))
         val running = build("running", listOf(runningStep))
+        val finishedStep = BuildStep("Run tests", listOf(action(5, Date()), action(5, Date(), 1)))
+        val finished = build("finished", listOf(finishedStep))
         val api = mockk<CircleCIAPIClientV1_1> {
-            every { getBuild("github", "owner", "repo", 42) } returns Observable.just(running)
+            every { getBuild("github", "owner", "repo", 42) } returnsMany
+                listOf(Observable.just(running), Observable.just(finished))
         }
         val output = mockk<BuildOutputClient> {
-            listOf("\u001B[31mred\n" to "still red\n", "\u001B[32mgreen\n" to "still green\n")
+            every { fetchFinalRawOutput(any(), any(), any()) } returns Observable.empty()
+            listOf("\u001B[31mbuild " to "failed\n", "\u001B[32mready\n" to "")
                 .forEachIndexed { index, (first, next) ->
                     val actionRef = BuildActionRef(BuildId("github", "owner", "repo", 42), index, 5)
                     every { fetchRawOutput(actionRef, any()) } answers {
@@ -798,20 +805,26 @@ class BuildStepPresenterTest : DescribeSpec({
             RxAndroidPlugins.setMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
             scope = presenter.attachToTestScope(mockk<BuildStepView>(relaxUnitFun = true))
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("red", "green", "")
+            presenter.logLines() shouldBe listOf("build ", "ready", "")
 
             scheduler.advanceTimeBy(1, SECONDS)
             verify(exactly = 4) { output.fetchRawOutput(any(), any()) }
             lifecycle.stop()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("red", "green", "")
+            presenter.logLines() shouldBe listOf("build ", "ready", "")
 
             lifecycle.start()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("red", "green", "still red", "still green", "")
-            val red = 0xFFF00000.toInt()
-            val green = 0xFF00F000.toInt()
-            (0..3).map { presenter.log[it].single().color } shouldBe listOf(red, green, red, green)
+            presenter.logLines() shouldBe listOf("build failed", "ready", "")
+            presenter.logSearchAvailable.value shouldBe true
+            presenter.log[0].map { it.color } shouldBe listOf(0xFFF00000.toInt(), 0xFFF00000.toInt())
+            presenter.log[1].single().color shouldBe 0xFF00F000.toInt()
+            val snapshot = presenter.log.snapshot()
+            listOf("build failed", "ready").forEachIndexed { line, query ->
+                val matches = LogMatchIndex.find(snapshot, query).blockingFirst()
+                matches.size shouldBe 1
+                matches[0] shouldBe LogMatch(line, 0, query.length)
+            }
         } finally {
             scope?.destroy()
             RxAndroidPlugins.reset()

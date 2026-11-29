@@ -17,6 +17,7 @@ import com.unhappychoice.norimaki.infrastructure.output.BuildOutputClient
 import com.unhappychoice.norimaki.infrastructure.output.OUTPUT_LIMIT_MESSAGE
 import com.unhappychoice.norimaki.infrastructure.output.RawOutputChunk
 import com.unhappychoice.norimaki.presentation.log.BuildLog
+import com.unhappychoice.norimaki.presentation.log.LogActionId
 import com.unhappychoice.norimaki.presentation.log.LogChunkFormatter
 import com.unhappychoice.norimaki.presentation.log.LogSpan
 import com.unhappychoice.norimaki.presentation.presenter.core.PresenterNeedsToken
@@ -94,7 +95,7 @@ class BuildStepPresenter internal constructor(
                 onNext = { (actionId, lines, nextFormatter) ->
                     progress.pending.removeFirst()
                     progress.committedFormatters[actionId] = nextFormatter
-                    log.append(lines)
+                    log.append(lines, actionId)
                 },
                 onComplete = {
                     progress.renderComplete = true
@@ -239,11 +240,6 @@ private fun BuildId.actionCompletion(step: BuildStep?): Map<BuildActionRef, Bool
 internal data class ActionSnapshot(val actionCompletion: Map<BuildActionRef, Boolean>, val finished: Boolean)
 
 internal data class ActionLogChunk(val actionId: LogActionId, val text: String)
-
-internal sealed interface LogActionId {
-    data class Completed(val index: Int) : LogActionId
-    data class Live(val action: BuildActionRef) : LogActionId
-}
 
 private class StepOutputProgress {
     val committedFormatters = mutableMapOf<LogActionId, LogChunkFormatter>()
