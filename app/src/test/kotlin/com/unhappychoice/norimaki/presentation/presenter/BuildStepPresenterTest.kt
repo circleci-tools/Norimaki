@@ -9,6 +9,7 @@ import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.domain.model.BuildStepId
 import com.unhappychoice.norimaki.domain.service.SessionService
 import com.unhappychoice.norimaki.infrastructure.output.BuildOutputClient
+import com.unhappychoice.norimaki.infrastructure.output.DEFAULT_OUTPUT_BYTE_LIMIT
 import com.unhappychoice.norimaki.infrastructure.output.OUTPUT_LIMIT_MESSAGE
 import com.unhappychoice.norimaki.infrastructure.output.RawOutputChunk
 import com.unhappychoice.norimaki.presentation.log.LogChunkFormatter
@@ -325,7 +326,11 @@ class BuildStepPresenterTest : DescribeSpec({
         }
     }
 
-    it("renders buffered final output on restart without fetching again") {
+    it("caps completed output across actions and replays the buffered limit notice on restart") {
+        val first = "a".repeat(900 * 1024)
+        val second = "b".repeat(900 * 1024)
+        val expected = (first + second.take(DEFAULT_OUTPUT_BYTE_LIMIT - first.length) +
+            STEP_OUTPUT_LIMIT_MESSAGE).split('\n')
         val formatting = TestScheduler()
         val chunks = PublishSubject.create<String>()
         val firstUrl = "https://circleci.com/first"
@@ -336,13 +341,16 @@ class BuildStepPresenterTest : DescribeSpec({
         val finishedAction = action(5, Date(), actionIndex = 1).apply {
             every { outputUrl } returns finalUrl
         }
-        val finishedStep = BuildStep("Run tests", listOf(firstAction, finishedAction))
+        val skippedAction = action(5, Date(), actionIndex = 2).apply {
+            every { outputUrl } returns "https://circleci.com/skipped"
+        }
+        val finishedStep = BuildStep("Run tests", listOf(firstAction, finishedAction, skippedAction))
         val finishedBuild = build("finished", listOf(finishedStep))
         val api = mockk<CircleCIAPIClientV1_1> {
             every { getBuild("github", "owner", "repo", 42) } returns Observable.just(finishedBuild)
         }
         val output = mockk<BuildOutputClient> {
-            every { fetchOutput(firstUrl) } returns Observable.just("first")
+            every { fetchOutput(firstUrl) } returns Observable.just(first)
             every { fetchOutput(finalUrl) } returns chunks
         }
         val activity = mockk<MainActivity>()
@@ -365,29 +373,35 @@ class BuildStepPresenterTest : DescribeSpec({
 
             scope = presenter.attachToTestScope(view)
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first")
+            presenter.logLines() shouldBe listOf(first)
 
-            chunks.onNext(" last")
+            lifecycle.stop()
+            lifecycle.start()
+            formatting.triggerActions()
+            presenter.logLines() shouldBe listOf(first)
+
+            chunks.onNext(second)
             chunks.onComplete()
             lifecycle.stop()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first")
+            presenter.logLines() shouldBe listOf(first)
             presenter.logSearchAvailable.value shouldBe false
 
             lifecycle.start()
             presenter.logSearchAvailable.value shouldBe false
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first last")
+            presenter.logLines() shouldBe expected
             presenter.logSearchAvailable.value shouldBe true
 
             lifecycle.stop()
             lifecycle.start()
             formatting.triggerActions()
-            presenter.logLines() shouldBe listOf("first last")
+            presenter.logLines() shouldBe expected
             presenter.logSearchAvailable.value shouldBe true
-            verify(exactly = 1) { api.getBuild("github", "owner", "repo", 42) }
+            verify(exactly = 2) { api.getBuild("github", "owner", "repo", 42) }
             verify(exactly = 1) { output.fetchOutput(firstUrl) }
-            verify(exactly = 1) { output.fetchOutput(finalUrl) }
+            verify(exactly = 2) { output.fetchOutput(finalUrl) }
+            verify(exactly = 0) { output.fetchOutput("https://circleci.com/skipped") }
             verify(exactly = 0) { output.fetchRawOutput(any(), any()) }
             verify(exactly = 0) { output.fetchFinalRawOutput(any(), any(), any()) }
         } finally {
@@ -592,6 +606,66 @@ class BuildStepPresenterTest : DescribeSpec({
             scheduler.advanceTimeBy(30, SECONDS)
             verify(exactly = 4) { api.getBuild("github", "owner", "repo", 42) }
             verify(exactly = 7) { output.fetchRawOutput(any(), any()) }
+        } finally {
+            scope?.destroy()
+            RxAndroidPlugins.reset()
+            RxJavaPlugins.reset()
+        }
+    }
+
+    it("preserves the shared live budget across foregrounding and stops at the step limit") {
+        val scheduler = TestScheduler()
+        val activity = mockk<MainActivity>()
+        val lifecycle = PollingLifecycle(activity).apply { start() }
+        val step = BuildStep("Run tests", (0..2).map { action(5, null, it) })
+        val running = build("running", listOf(step))
+        val api = mockk<CircleCIAPIClientV1_1> {
+            every { getBuild("github", "owner", "repo", 42) } returns Observable.just(running)
+        }
+        val first = "a".repeat(900 * 1024)
+        val roomForSecond = DEFAULT_OUTPUT_BYTE_LIMIT - first.length
+        val second = "b".repeat(roomForSecond - 1)
+        val secondBytes = (second + "é" + "c".repeat(700 * 1024)).toByteArray()
+        val url = "https://circleci.com/api/private/output/raw/github/owner/repo/42/output"
+        val output = mockk<BuildOutputClient> {
+            every { fetchRawOutput("$url/0/5", 0L) } returns Observable.just(RawOutputChunk(first.toByteArray()))
+            every { fetchRawOutput("$url/0/5", first.length.toLong()) } returns Observable.empty()
+            every { fetchRawOutput("$url/1/5", 0L) } returnsMany listOf(
+                Observable.never(),
+                Observable.just(RawOutputChunk(secondBytes))
+            )
+        }
+        val presenter = BuildStepPresenter { output }.apply {
+            di = DI {
+                bind<BuildId>() with singleton { BuildId("github", "owner", "repo", 42) }
+                bind<BuildStepId>() with singleton { BuildStepId(5) }
+                bind<MainActivity>() with singleton { activity }
+                bind<SessionService>() with singleton { testSession(api) }
+            }
+        }
+        val view = mockk<BuildStepView>(relaxUnitFun = true)
+        var scope: MortarScope? = null
+        try {
+            RxJavaPlugins.setComputationSchedulerHandler { scheduler }
+            RxJavaPlugins.setIoSchedulerHandler { Schedulers.trampoline() }
+            RxAndroidPlugins.setInitMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
+            RxAndroidPlugins.setMainThreadSchedulerHandler { RxJava3Schedulers.trampoline() }
+            scope = presenter.attachToTestScope(view)
+            presenter.logLines() shouldBe listOf(first)
+
+            lifecycle.stop()
+            lifecycle.start()
+            val expected = (first + second + STEP_OUTPUT_LIMIT_MESSAGE).split('\n')
+            presenter.logLines() shouldBe expected
+            presenter.logSearchAvailable.value shouldBe true
+
+            lifecycle.stop()
+            lifecycle.start()
+            scheduler.advanceTimeBy(30, SECONDS)
+            presenter.logLines() shouldBe expected
+            verify(exactly = 1) { output.fetchRawOutput("$url/0/5", first.length.toLong()) }
+            verify(exactly = 2) { output.fetchRawOutput("$url/1/5", 0L) }
+            verify(exactly = 0) { output.fetchRawOutput("$url/2/5", any()) }
         } finally {
             scope?.destroy()
             RxAndroidPlugins.reset()
