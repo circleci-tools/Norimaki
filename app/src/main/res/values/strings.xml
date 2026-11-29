@@ -50,6 +50,7 @@
     <string name="build_list_branch_name">Exact branch name</string>
     <string name="build_list_apply_branch">Apply</string>
     <string name="workflow_refresh">Refresh</string>
+    <string name="workflow_jobs_partial">Showing partial results. More workflow jobs may be available.</string>
     <string name="workflow_no_jobs">No jobs in this workflow.</string>
     <string name="workflow_load_error">Could not load workflow jobs. Try refreshing.</string>
     <string name="workflow_approve_title">Approve held job?</string>
