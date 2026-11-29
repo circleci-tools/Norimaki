@@ -2,6 +2,7 @@ package com.unhappychoice.norimaki.domain.service
 
 import com.github.unhappychoice.circleci.CircleCIAPIClientV1_1
 import com.github.unhappychoice.circleci.v1.response.User
+import com.unhappychoice.norimaki.domain.model.BuildId
 import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
@@ -185,6 +186,8 @@ class SessionServiceTest : DescribeSpec({
             accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("second", "first")
             fixture.writtenTokens shouldBe listOf("second", "first")
             fixture.savedToken shouldBe "first"
+            val superseded = earlier.values().single()
+            superseded.startRebuild(BuildId("github", "owner", "repo", 123), clearCache = false) shouldBe null
         }
 
         it("keeps the saved session active when a request arriving during its write is rejected") {
