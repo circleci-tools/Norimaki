@@ -9,6 +9,8 @@ internal class Utf8StreamDecoder {
         .onMalformedInput(CodingErrorAction.REPLACE)
     private var pending = byteArrayOf()
 
+    fun copy(): Utf8StreamDecoder = Utf8StreamDecoder().also { it.pending = pending }
+
     fun decode(bytes: ByteArray): String = decode(bytes, endOfInput = false)
 
     fun finish(): String = decode(byteArrayOf(), endOfInput = true)
