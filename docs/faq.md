@@ -75,8 +75,12 @@ artifact again.
 
 ### "Could not rebuild. Try again."
 
-The rebuild request to CircleCI failed; use **Clear cache and rebuild** or the plain rebuild action
-again from the build details screen.
+For a plain rebuild, this message means the rebuild request to CircleCI failed. If you chose
+**Clear project cache and rebuild**, the message can also mean that deleting the project cache failed
+before Norimaki sent the rebuild request.
+
+Retry the action you originally chose from the build details screen. Use **Clear project cache and
+rebuild** only when you need to clear the entire project's build cache.
 
 ### What does "Clear project cache and rebuild" actually clear?
 
