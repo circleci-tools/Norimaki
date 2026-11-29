@@ -165,7 +165,7 @@ class SessionServiceTest : DescribeSpec({
             accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("first")
         }
 
-        it("publishes only the newer replacement when it is requested during the earlier write") {
+        it("publishes both replacements in save order when the second arrives during the first write") {
             val io = TestScheduler()
             val fixture = SessionFixture(ioScheduler = io)
             val accounts = fixture.session.changes.test()
@@ -180,36 +180,55 @@ class SessionServiceTest : DescribeSpec({
             fixture.secondVerification.onSuccess(fixture.secondUser)
             io.triggerActions()
 
-            earlier.assertFailure(IllegalStateException::class.java)
+            earlier.assertComplete().assertNoErrors().assertValue { it.token == "second" }
             latest.assertComplete().assertNoErrors().assertValue { it.token == "first" }
-            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("first")
+            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("second", "first")
             fixture.writtenTokens shouldBe listOf("second", "first")
             fixture.savedToken shouldBe "first"
         }
 
-        it("keeps the session empty when a request arriving during the earlier write fails") {
-            val io = TestScheduler()
+        it("keeps the saved session active when a request arriving during its write is rejected") {
             val failure = IllegalStateException("Rejected token")
-            val fixture = SessionFixture(Single.error(failure), ioScheduler = io)
+            val fixture = SessionFixture(Single.error(failure))
             val accounts = fixture.session.changes.test()
             val latest = TestObserver<VerifiedSession>()
-            fixture.onWrite = { fixture.session.replace("first").subscribe(latest) }
+            fixture.onWrite = {
+                fixture.session.replace("first").subscribe(latest)
+                latest.assertNotComplete().assertNoErrors().assertNoValues()
+            }
 
             val earlier = fixture.session.replace("second").test()
-            io.triggerActions()
             fixture.secondVerification.onSuccess(fixture.secondUser)
-            io.triggerActions()
 
-            earlier.assertFailure(IllegalStateException::class.java)
+            earlier.assertComplete().assertNoErrors()
+            val saved = earlier.values().single()
+            saved.token shouldBe "second"
             latest.assertError(failure)
-            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe emptyList<String>()
-            fixture.session.hasVerifiedSession shouldBe false
+            accounts.values().map { it.toNullable() }.dropWhile { it == null } shouldBe listOf(saved)
+            fixture.session.hasVerifiedSession shouldBe true
+            fixture.writtenTokens shouldBe listOf("second")
+            fixture.savedToken shouldBe saved.token
+            fixture.session.restore().test().assertResult(saved)
+        }
+
+        it("reports a waiting replacement's save failure and keeps the earlier saved session") {
+            val fixture = SessionFixture()
+            val failure = IllegalStateException("Credential store unavailable")
+            val latest = TestObserver<VerifiedSession>()
+            fixture.onWrite = {
+                fixture.onWrite = { throw failure }
+                fixture.session.replace("first").subscribe(latest)
+            }
+
+            val earlier = fixture.session.replace("second").test()
+            fixture.secondVerification.onSuccess(fixture.secondUser)
+
+            earlier.assertComplete().assertNoErrors().assertValue { it.token == "second" }
+            latest.assertError { it is TokenSaveException && it.cause === failure }
+            latest.assertNoValues()
             fixture.writtenTokens shouldBe listOf("second")
             fixture.savedToken shouldBe "second"
-
-            val restored = fixture.session.restore().test()
-            io.triggerActions()
-            restored.assertComplete().assertNoErrors().assertValue { it.token == "second" }
+            fixture.session.restore().test().assertResult(earlier.values().single())
         }
 
         it("rejects a restore that completes before a queued replacement starts") {

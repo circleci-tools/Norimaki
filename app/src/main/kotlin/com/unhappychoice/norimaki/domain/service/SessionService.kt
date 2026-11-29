@@ -12,6 +12,7 @@ import io.reactivex.Scheduler
 import io.reactivex.Single
 import io.reactivex.schedulers.Schedulers
 import io.reactivex.subjects.BehaviorSubject
+import io.reactivex.subjects.CompletableSubject
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -75,11 +76,12 @@ class SessionService(
 ) {
     private val active = BehaviorSubject.createDefault<Optional<VerifiedSession>>(None)
     private val lock = Any()
-    // Register new requests during token writes and serialize registration with session publication.
+    // Register requests without waiting for a token write.
     private val publicationLock = Any()
     private val replacementRequests = AtomicInteger()
     private var attempt = 0
     private var pendingRestore: Single<VerifiedSession>? = null
+    private var pendingSave: CompletableSubject? = null
 
     val changes: Observable<Optional<VerifiedSession>> = active.observeOn(observerScheduler)
     val hasVerifiedSession: Boolean get() = active.value?.toNullable() != null
@@ -95,15 +97,22 @@ class SessionService(
     }.subscribeOn(ioScheduler).observeOn(observerScheduler)
 
     fun replace(token: String): Single<VerifiedSession> = Single.defer {
-        val request = synchronized(publicationLock) { replacementRequests.incrementAndGet() }
-        startReplacement(token, request).subscribeOn(ioScheduler)
+        val (request, save) = synchronized(publicationLock) {
+            replacementRequests.incrementAndGet() to pendingSave
+        }
+        val replacement = startReplacement(token, request, preserveSession = save != null).subscribeOn(ioScheduler)
+        save?.andThen(replacement) ?: replacement
     }.observeOn(observerScheduler)
 
-    private fun startReplacement(token: String, request: Int): Single<VerifiedSession> = Single.defer {
+    private fun startReplacement(
+        token: String,
+        request: Int,
+        preserveSession: Boolean
+    ): Single<VerifiedSession> = Single.defer {
         synchronized(lock) {
             check(request == replacementRequests.get()) { "Authentication was superseded" }
             pendingRestore = null
-            authenticate(token, ++attempt, request, persistToken = true)
+            authenticate(token, ++attempt, request, persistToken = true, preserveSession = preserveSession)
         }
     }
 
@@ -126,25 +135,41 @@ class SessionService(
         token: String,
         currentAttempt: Int,
         request: Int,
-        persistToken: Boolean
+        persistToken: Boolean,
+        preserveSession: Boolean = false
     ): Single<VerifiedSession> = Single.defer {
         synchronized(lock) {
             checkCurrentAuthentication(currentAttempt, request)
-            active.onNext(None)
+            if (!preserveSession) active.onNext(None)
         }
         require(token.isNotBlank()) { "Enter an API token" }
         val client = createClient(token)
         verify(client).observeOn(if (persistToken) persistenceScheduler else ioScheduler).map { user ->
+            val session = VerifiedSession(token, user, client)
             synchronized(lock) {
-                checkCurrentAuthentication(currentAttempt, request)
-                if (persistToken) saveToken(token)
-                synchronized(publicationLock) {
+                if (persistToken) {
+                    saveAndPublish(session, currentAttempt, request)
+                } else synchronized(publicationLock) {
                     checkCurrentAuthentication(currentAttempt, request)
-                    VerifiedSession(token, user, client).also {
-                        active.onNext(Some(it))
-                    }
+                    active.onNext(Some(session))
                 }
             }
+            session
+        }
+    }
+
+    private fun saveAndPublish(session: VerifiedSession, currentAttempt: Int, request: Int) {
+        val save = synchronized(publicationLock) {
+            checkCurrentAuthentication(currentAttempt, request)
+            CompletableSubject.create().also { pendingSave = it }
+        }
+        try {
+            // Once the write starts, publish its success before starting any waiting replacement.
+            saveToken(session.token)
+            active.onNext(Some(session))
+        } finally {
+            synchronized(publicationLock) { pendingSave = null }
+            save.onComplete()
         }
     }
 
