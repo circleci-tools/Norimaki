@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference
 class BuildStepPresenter internal constructor(
     private val outputFormattingScheduler: () -> Scheduler = Schedulers::io,
     private val formatChunk: (LogChunkFormatter, String) -> List<List<LogSpan>> = LogChunkFormatter::format,
+    private val outputProcessingScheduler: () -> Scheduler = Schedulers::io,
     private val createOutputClient: (String) -> BuildOutputClient
 ) : PresenterNeedsToken<BuildStepView>() {
     constructor() : this(createOutputClient = { BuildOutputClient(it) })
@@ -113,7 +114,7 @@ class BuildStepPresenter internal constructor(
             view?.showStep(step)
             progress.step = step
             val output = if (!progress.raw.started && step.isFinished()) {
-                completedOutput(step, outputClient, progress)
+                completedOutput(step, outputClient, progress, display)
             } else {
                 runningOutput(build, step, client, outputClient, progress.raw, display)
             }
@@ -124,13 +125,16 @@ class BuildStepPresenter internal constructor(
     private fun completedOutput(
         step: BuildStep,
         outputClient: BuildOutputClient,
-        progress: StepOutputProgress
+        progress: StepOutputProgress,
+        display: Scheduler
     ): Observable<String> =
         completedActionLogs(
             step.actions.mapNotNull { it.outputUrl }.drop(progress.completedActions),
-            onActionOutput = { progress.completedActions++ }
+            onActionOutput = { progress.completedActions++ },
+            processing = outputProcessingScheduler(),
+            delivery = display
         ) { url ->
-            Observable.defer { outputClient.fetchOutput(url) }.subscribeOnIoObserveOnUI()
+            Observable.defer { outputClient.fetchOutput(url) }.subscribeOn(Schedulers.io())
         }
 
     internal fun runningOutput(
@@ -147,14 +151,14 @@ class BuildStepPresenter internal constructor(
         } else {
             actionSnapshots(client).observeOn(delivery)
         }
-        // Deliver chunks on the same scheduler that commits their offsets and appends the log.
         return pollActionOutputs(
             actions,
             snapshots,
-            { action, offset -> outputClient.fetchRawOutput(action, offset).observeOn(delivery, true) },
+            outputClient::fetchRawOutput,
             progress = progress,
             delivery = delivery,
-            fetchFinalOutput = { action, offset -> outputClient.fetchFinalRawOutput(action, offset).observeOn(delivery, true) }
+            processing = outputProcessingScheduler(),
+            fetchFinalOutput = { action, offset -> outputClient.fetchFinalRawOutput(action, offset) }
         )
     }
 
@@ -203,13 +207,17 @@ internal fun pollBuildStep(
 internal fun completedActionLogs(
     outputUrls: List<String>,
     onActionOutput: () -> Unit = {},
+    processing: Scheduler = Schedulers.trampoline(),
+    delivery: Scheduler = Schedulers.trampoline(),
     fetchOutput: (String) -> Observable<String>
 ): Observable<String> =
     Observable.fromIterable(outputUrls).concatMap { url ->
         val ansiStream = AnsiEscapeStream()
         Observable.defer { fetchOutput(url) }
+            .observeOn(processing, true)
             .map(ansiStream::strip)
             .onErrorReturnItem("\n[Some output could not be loaded.]\n")
+            .observeOn(delivery, true)
             .doOnNext { onActionOutput() }
             .filter { it.isNotEmpty() }
     }
@@ -232,10 +240,8 @@ private class StepOutputProgress {
 internal class RawOutputProgress {
     val actions = AtomicReference(emptyMap<BuildActionRef, Boolean>())
     val caughtUpActions = mutableSetOf<BuildActionRef>()
-    val decoders = mutableMapOf<BuildActionRef, Utf8StreamDecoder>()
-    val ansiStreams = mutableMapOf<BuildActionRef, AnsiEscapeStream>()
+    val cursors = mutableMapOf<BuildActionRef, RawActionCursor>()
     val finishedActions = mutableSetOf<BuildActionRef>()
-    val offsets = mutableMapOf<BuildActionRef, Long>()
     val started get() = actions.get().isNotEmpty()
 
     fun rememberActions(completion: Map<BuildActionRef, Boolean>) {
@@ -251,14 +257,12 @@ internal fun pollActionOutputs(
     scheduler: Scheduler = Schedulers.computation(),
     progress: RawOutputProgress? = null,
     delivery: Scheduler = Schedulers.trampoline(),
+    processing: Scheduler = Schedulers.trampoline(),
     fetchFinalOutput: (BuildActionRef, Long) -> Observable<RawOutputChunk> = fetchOutput
 ): Observable<String> = Observable.defer {
     val state = progress ?: RawOutputProgress()
     state.rememberActions(initialActionCompletion)
-    val decoders = state.decoders
-    val ansiStreams = state.ansiStreams
     val finishedActions = state.finishedActions
-    val offsets = state.offsets
     val reading = AtomicBoolean()
     val stepFinished = snapshots
         .doOnNext { snapshot -> state.rememberActions(snapshot.actionCompletion) }
@@ -272,31 +276,56 @@ internal fun pollActionOutputs(
                 action !in finishedActions && (finishing || action !in state.caughtUpActions)
             }.map { (action, finished) ->
                 val read = Observable.defer {
-                    val decoder = decoders.getOrPut(action) { Utf8StreamDecoder() }
-                    val offset = offsets.getOrDefault(action, 0L)
+                    val cursor = state.cursors[action] ?: RawActionCursor()
                     val fetch = if (finishing || finished) fetchFinalOutput else fetchOutput
-                    val ansiStream = ansiStreams.getOrPut(action) { AnsiEscapeStream() }
-                    val chunks = fetch(action, offset).map { chunk ->
-                        offsets[action] = offsets.getOrDefault(action, 0L) + chunk.bytes.size
-                        val log = decoder.decode(chunk.bytes)
-                        if (chunk.limitReached) {
-                            finishedActions.add(action)
-                            ansiStream.strip(log + decoder.finish()) + OUTPUT_LIMIT_MESSAGE
-                        } else {
-                            ansiStream.strip(log)
+                    readActionOutput(cursor, fetch(action, cursor.offset), finishing, processing)
+                        .observeOn(delivery, true)
+                        .map { chunk ->
+                            // Commit parser state and offset alongside the text queued for display.
+                            state.cursors[action] = chunk.cursor
+                            if (chunk.finished) finishedActions.add(action)
+                            chunk.text
                         }
-                    }
-                    when {
-                        finishing -> chunks.concatWith(Observable.fromCallable {
-                            if (finishedActions.add(action)) ansiStream.strip(decoder.finish()) else ""
-                        })
-                        finished -> chunks.doOnComplete { state.caughtUpActions.add(action) }
-                        else -> chunks
-                    }
+                        .doOnComplete { if (!finishing && finished) state.caughtUpActions.add(action) }
                 }
                 if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
             }
             val batch = Observable.concatDelayError(reads).filter { it.isNotEmpty() }
             if (finishing) batch else batch.doOnComplete { reading.set(false) }
         }
+}
+
+internal class RawActionCursor(
+    val offset: Long = 0,
+    val decoder: Utf8StreamDecoder = Utf8StreamDecoder(),
+    val ansi: AnsiEscapeStream = AnsiEscapeStream()
+)
+
+private data class DecodedOutput(val text: String, val cursor: RawActionCursor, val finished: Boolean)
+
+private fun readActionOutput(
+    cursor: RawActionCursor,
+    source: Observable<RawOutputChunk>,
+    finishing: Boolean,
+    processing: Scheduler
+): Observable<DecodedOutput> {
+    var offset = cursor.offset
+    // A cancelled read can keep running briefly, so work on copies of the committed parsers.
+    val decoder = cursor.decoder.copy()
+    val ansi = cursor.ansi.copy()
+    var capped = false
+    val chunks = source.observeOn(processing, true).map { chunk ->
+        offset += chunk.bytes.size
+        val decoded = decoder.decode(chunk.bytes)
+        capped = chunk.limitReached
+        val text = if (capped) ansi.strip(decoded + decoder.finish()) + OUTPUT_LIMIT_MESSAGE else ansi.strip(decoded)
+        DecodedOutput(text, RawActionCursor(offset, decoder.copy(), ansi.copy()), capped)
+    }
+    if (!finishing) return chunks
+    return chunks.concatWith(Observable.defer {
+        if (capped) Observable.empty() else Observable.fromCallable {
+            val text = ansi.strip(decoder.finish())
+            DecodedOutput(text, RawActionCursor(offset, decoder, ansi), finished = true)
+        }
+    })
 }
