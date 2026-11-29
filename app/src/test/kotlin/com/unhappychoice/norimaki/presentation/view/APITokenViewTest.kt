@@ -12,6 +12,8 @@ import android.widget.EditText
 import com.unhappychoice.norimaki.MainActivity
 import com.unhappychoice.norimaki.R
 import com.unhappychoice.norimaki.infrastructure.preference.APITokenPreference
+import com.unhappychoice.norimaki.infrastructure.preference.generateAesKey
+import com.unhappychoice.norimaki.infrastructure.preference.withAndroidKeyStore
 import com.unhappychoice.norimaki.presentation.screen.APITokenScreen
 import com.unhappychoice.norimaki.presentation.screen.BuildListScreen
 import flow.Flow
@@ -33,6 +35,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class APITokenViewTest {
+    private val key = generateAesKey()
     private val scheduler = TestScheduler()
 
     @Before
@@ -46,7 +49,7 @@ class APITokenViewTest {
     }
 
     @Test
-    fun masksTokensAndExcludesThemFromSavedViewState() {
+    fun masksTokensAndExcludesThemFromSavedViewState() = withAndroidKeyStore({ key }) {
         val preference = APITokenPreference(RuntimeEnvironment.getApplication())
         val savedToken = "saved-dummy-token"
         val replacement = "replacement_Dummy-Token.123"
