@@ -2,6 +2,7 @@ package com.unhappychoice.norimaki.domain.service
 
 import com.github.unhappychoice.circleci.CircleCIAPIClientV1_1
 import com.github.unhappychoice.circleci.v1.response.User
+import com.unhappychoice.norimaki.domain.model.BuildId
 import io.kotest.core.spec.style.DescribeSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
@@ -108,14 +109,18 @@ class SessionServiceTest : DescribeSpec({
         it("does not publish a replacement when saving the token fails") {
             val failure = IllegalStateException("Credential store unavailable")
             val fixture = SessionFixture(writeFailure = failure)
-            fixture.session.restore().blockingGet()
+            val first = fixture.session.restore().blockingGet()
+            val accounts = fixture.session.changes.test()
 
             val replacement = fixture.session.replace("second").test()
             fixture.secondVerification.onSuccess(fixture.secondUser)
 
-            replacement.assertError(failure)
+            replacement.assertError { it is TokenSaveException && it.cause === failure }
+            replacement.assertNoValues()
+            accounts.values().map { it.toNullable() } shouldBe listOf(first, null)
             fixture.session.hasVerifiedSession shouldBe false
             fixture.savedToken shouldBe "first"
+            fixture.session.restore().blockingGet().token shouldBe "first"
         }
 
         it("skips an older replacement that is still queued when a newer one is requested") {
@@ -161,29 +166,72 @@ class SessionServiceTest : DescribeSpec({
             accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("first")
         }
 
-        it("commits a saved replacement when a newer request arrives during the write and fails") {
+        it("publishes both replacements in save order when the second arrives during the first write") {
             val io = TestScheduler()
-            val failure = IllegalStateException("Rejected token")
-            val fixture = SessionFixture(Single.error(failure), ioScheduler = io)
+            val fixture = SessionFixture(ioScheduler = io)
             val accounts = fixture.session.changes.test()
             val latest = TestObserver<VerifiedSession>()
-            fixture.onWrite = { fixture.session.replace("first").subscribe(latest) }
+            fixture.onWrite = {
+                fixture.onWrite = {}
+                fixture.session.replace("first").subscribe(latest)
+            }
 
             val earlier = fixture.session.replace("second").test()
             io.triggerActions()
             fixture.secondVerification.onSuccess(fixture.secondUser)
             io.triggerActions()
 
-            earlier.assertComplete()
+            earlier.assertComplete().assertNoErrors().assertValue { it.token == "second" }
+            latest.assertComplete().assertNoErrors().assertValue { it.token == "first" }
+            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("second", "first")
+            fixture.writtenTokens shouldBe listOf("second", "first")
+            fixture.savedToken shouldBe "first"
+            val superseded = earlier.values().single()
+            superseded.startRebuild(BuildId("github", "owner", "repo", 123), clearCache = false) shouldBe null
+        }
+
+        it("keeps the saved session active when a request arriving during its write is rejected") {
+            val failure = IllegalStateException("Rejected token")
+            val fixture = SessionFixture(Single.error(failure))
+            val accounts = fixture.session.changes.test()
+            val latest = TestObserver<VerifiedSession>()
+            fixture.onWrite = {
+                fixture.session.replace("first").subscribe(latest)
+                latest.assertNotComplete().assertNoErrors().assertNoValues()
+            }
+
+            val earlier = fixture.session.replace("second").test()
+            fixture.secondVerification.onSuccess(fixture.secondUser)
+
+            earlier.assertComplete().assertNoErrors()
+            val saved = earlier.values().single()
+            saved.token shouldBe "second"
             latest.assertError(failure)
-            accounts.values().mapNotNull { it.toNullable()?.token } shouldBe listOf("second")
-            fixture.session.hasVerifiedSession shouldBe false
+            accounts.values().map { it.toNullable() }.dropWhile { it == null } shouldBe listOf(saved)
+            fixture.session.hasVerifiedSession shouldBe true
+            fixture.writtenTokens shouldBe listOf("second")
+            fixture.savedToken shouldBe saved.token
+            fixture.session.restore().test().assertResult(saved)
+        }
+
+        it("reports a waiting replacement's save failure and keeps the earlier saved session") {
+            val fixture = SessionFixture()
+            val failure = IllegalStateException("Credential store unavailable")
+            val latest = TestObserver<VerifiedSession>()
+            fixture.onWrite = {
+                fixture.onWrite = { throw failure }
+                fixture.session.replace("first").subscribe(latest)
+            }
+
+            val earlier = fixture.session.replace("second").test()
+            fixture.secondVerification.onSuccess(fixture.secondUser)
+
+            earlier.assertComplete().assertNoErrors().assertValue { it.token == "second" }
+            latest.assertError { it is TokenSaveException && it.cause === failure }
+            latest.assertNoValues()
             fixture.writtenTokens shouldBe listOf("second")
             fixture.savedToken shouldBe "second"
-
-            val restored = fixture.session.restore().test()
-            io.triggerActions()
-            restored.assertComplete().assertNoErrors().assertValue { it.token == "second" }
+            fixture.session.restore().test().assertResult(earlier.values().single())
         }
 
         it("rejects a restore that completes before a queued replacement starts") {
