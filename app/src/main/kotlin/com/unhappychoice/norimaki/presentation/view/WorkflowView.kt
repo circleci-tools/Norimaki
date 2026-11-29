@@ -79,8 +79,9 @@ class WorkflowView(context: Context, attr: AttributeSet) : BaseView<WorkflowView
         val messages = listOfNotNull(
             state.message?.let { resources.getString(it) },
             resources.getString(R.string.workflow_load_error).takeIf { state.refreshFailed },
+            resources.getString(R.string.workflow_jobs_partial).takeIf { state.isPartial },
             resources.getString(R.string.workflow_no_jobs)
-                .takeIf { state.jobs.isEmpty() && !state.busy && state.message == null }
+                .takeIf { state.jobs.isEmpty() && !state.busy && state.message == null && !state.isPartial }
         )
         binding.message.text = messages.joinToString("\n")
         binding.message.isVisible = messages.isNotEmpty()

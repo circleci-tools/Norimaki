@@ -96,9 +96,13 @@ class WorkflowPresenter(
         val request = client.jobs(screen.workflowId)
             .subscribeOn(Schedulers.io())
             .observeOn(androidMainScheduler())
-            .subscribe({ jobs ->
+            .subscribe({ result ->
                 pendingOutcome = null
-                state.value = WorkflowState(jobs, message = outcome?.let { approvalMessage(it, jobs) })
+                state.value = WorkflowState(
+                    jobs = result.jobs,
+                    message = outcome?.let { approvalMessage(it, result.jobs.takeUnless { result.isPartial }) },
+                    isPartial = result.isPartial
+                )
             }, {
                 state.value = state.value.copy(
                     busy = false,
@@ -124,5 +128,6 @@ internal data class WorkflowState(
     val jobs: List<WorkflowJob> = emptyList(),
     val busy: Boolean = false,
     val message: Int? = null,
-    val refreshFailed: Boolean = false
+    val refreshFailed: Boolean = false,
+    val isPartial: Boolean = false
 )
