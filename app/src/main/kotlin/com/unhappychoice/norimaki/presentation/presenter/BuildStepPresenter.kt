@@ -77,18 +77,23 @@ class BuildStepPresenter internal constructor(
         canRetryStepLoad.value = false
         if (!progress.fetchComplete) logSearchAvailable.value = false
         val display = androidMainScheduler()
-        val formatter = progress.formatter.copy()
+        val formatters = progress.committedFormatters.toMutableMap()
         val output = if (progress.fetchComplete) Observable.empty() else fetchStepOutput(client, outputClient, progress, display)
         // Fetch progress includes pending chunks. Replay those chunks if delivery is cancelled.
         return Observable.fromIterable(progress.pending.toList())
             .concatWith(output)
             .observeOn(outputFormattingScheduler(), true)
-            .map { formatChunk(formatter, it) to formatter.copy() }
+            .map { chunk ->
+                val formatter = formatters[chunk.actionId]?.copy() ?: LogChunkFormatter()
+                val lines = formatChunk(formatter, chunk.text)
+                formatters[chunk.actionId] = formatter
+                Triple(chunk.actionId, lines, formatter)
+            }
             .observeOn(display, true)
             .subscribeBy(
-                onNext = { (lines, nextFormatter) ->
+                onNext = { (actionId, lines, nextFormatter) ->
                     progress.pending.removeFirst()
-                    progress.formatter = nextFormatter
+                    progress.committedFormatters[actionId] = nextFormatter
                     log.append(lines)
                 },
                 onComplete = {
@@ -107,7 +112,7 @@ class BuildStepPresenter internal constructor(
         outputClient: BuildOutputClient,
         progress: StepOutputProgress,
         display: Scheduler
-    ): Observable<String> = pollBuildStep(stepId, previousStep = progress.step) { buildId.load(client) }
+    ): Observable<ActionLogChunk> = pollBuildStep(stepId, previousStep = progress.step) { buildId.load(client) }
         .subscribeOnIoObserveOnUI()
         .doOnError { canRetryStepLoad.value = true }
         .concatMap { (build, step) ->
@@ -119,8 +124,8 @@ class BuildStepPresenter internal constructor(
                 runningOutput(build, step, client, outputClient, progress.raw, display)
             }
             output
-                .map(progress.budget::accept)
-                .takeUntil { _: String -> progress.budget.exhausted }
+                .map { chunk -> chunk.copy(text = progress.budget.accept(chunk.text)) }
+                .takeUntil { _: ActionLogChunk -> progress.budget.exhausted }
                 .doOnComplete { progress.fetchComplete = true }
         }
         .doOnNext { progress.pending.addLast(it) }
@@ -130,9 +135,10 @@ class BuildStepPresenter internal constructor(
         outputClient: BuildOutputClient,
         progress: StepOutputProgress,
         display: Scheduler
-    ): Observable<String> =
+    ): Observable<ActionLogChunk> =
         completedActionLogs(
-            step.actions.mapNotNull { it.outputUrl }.drop(progress.completedActions),
+            step.actions.mapNotNull { it.outputUrl },
+            completedActions = progress.completedActions,
             onActionOutput = { progress.completedActions++ },
             processing = outputProcessingScheduler(),
             delivery = display
@@ -147,7 +153,7 @@ class BuildStepPresenter internal constructor(
         outputClient: BuildOutputClient,
         progress: RawOutputProgress? = null,
         delivery: Scheduler = Schedulers.trampoline()
-    ): Observable<String> {
+    ): Observable<ActionLogChunk> {
         val actions = buildId.actionCompletion(buildStep)
         val snapshots = if (build.isFinished() || buildStep.isFinished()) {
             Observable.just(ActionSnapshot(actions, finished = true))
@@ -209,12 +215,13 @@ internal fun pollBuildStep(
 
 internal fun completedActionLogs(
     outputUrls: List<String>,
+    completedActions: Int = 0,
     onActionOutput: () -> Unit = {},
     processing: Scheduler = Schedulers.trampoline(),
     delivery: Scheduler = Schedulers.trampoline(),
     fetchOutput: (String) -> Observable<String>
-): Observable<String> =
-    Observable.fromIterable(outputUrls).concatMap { url ->
+): Observable<ActionLogChunk> =
+    Observable.fromIterable(outputUrls.withIndex().drop(completedActions)).concatMap { (index, url) ->
         val ansiStream = AnsiEscapeStream()
         Observable.defer { fetchOutput(url) }
             .observeOn(processing, true)
@@ -223,6 +230,7 @@ internal fun completedActionLogs(
             .observeOn(delivery, true)
             .doOnNext { onActionOutput() }
             .filter { it.isNotEmpty() }
+            .map { ActionLogChunk(LogActionId.Completed(index), it) }
     }
 
 private fun BuildId.actionCompletion(step: BuildStep?): Map<BuildActionRef, Boolean> =
@@ -230,9 +238,16 @@ private fun BuildId.actionCompletion(step: BuildStep?): Map<BuildActionRef, Bool
 
 internal data class ActionSnapshot(val actionCompletion: Map<BuildActionRef, Boolean>, val finished: Boolean)
 
+internal data class ActionLogChunk(val actionId: LogActionId, val text: String)
+
+internal sealed interface LogActionId {
+    data class Completed(val index: Int) : LogActionId
+    data class Live(val action: BuildActionRef) : LogActionId
+}
+
 private class StepOutputProgress {
-    var formatter = LogChunkFormatter()
-    val pending = ArrayDeque<String>()
+    val committedFormatters = mutableMapOf<LogActionId, LogChunkFormatter>()
+    val pending = ArrayDeque<ActionLogChunk>()
     var step: BuildStep? = null
     var fetchComplete = false
     var renderComplete = false
@@ -263,7 +278,7 @@ internal fun pollActionOutputs(
     delivery: Scheduler = Schedulers.trampoline(),
     processing: Scheduler = Schedulers.trampoline(),
     fetchFinalOutput: (BuildActionRef, Long) -> Observable<RawOutputChunk> = fetchOutput
-): Observable<String> = Observable.defer {
+): Observable<ActionLogChunk> = Observable.defer {
     val state = progress ?: RawOutputProgress()
     state.rememberActions(initialActionCompletion)
     val finishedActions = state.finishedActions
@@ -292,9 +307,10 @@ internal fun pollActionOutputs(
                         }
                         .doOnComplete { if (!finishing && finished) state.caughtUpActions.add(action) }
                 }
-                if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
+                val chunks = if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
+                chunks.filter { it.isNotEmpty() }.map { ActionLogChunk(LogActionId.Live(action), it) }
             }
-            val batch = Observable.concatDelayError(reads).filter { it.isNotEmpty() }
+            val batch = Observable.concatDelayError(reads)
             if (finishing) batch else batch.doOnComplete { reading.set(false) }
         }
 }
