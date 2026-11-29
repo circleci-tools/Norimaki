@@ -1,0 +1,1 @@
+package fixture; public class BuildLogic { public static String load() { return "Fixture build logic loaded"; } }
