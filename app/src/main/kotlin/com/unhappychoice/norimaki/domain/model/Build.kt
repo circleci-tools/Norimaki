@@ -1,7 +1,6 @@
 package com.unhappychoice.norimaki.domain.model
 
 import com.github.unhappychoice.circleci.v1.response.Build
-import com.github.unhappychoice.circleci.v1.response.BuildAction
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 fun Build.repositoryString(): String = "$username / $reponame"
@@ -43,9 +42,6 @@ fun Build.projectId(): ProjectId = ProjectId(vcsType(), username.orEmpty(), repo
 fun Build.uniqueId(): String = "${projectName()}/$buildNum"
 
 fun Build.isFinished(): Boolean = lifecycle in listOf("finished", "not_run")
-
-fun Build.rawOutputUrl(action: BuildAction): String =
-    "https://circleci.com/api/private/output/raw/${vcsType()}/$username/$reponame/$buildNum/output/${action.index}/${action.step}"
 
 fun Build.vcsType(): String = vcsTypeFromUrl(vcsUrl)
 
