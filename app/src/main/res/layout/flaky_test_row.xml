@@ -19,6 +19,11 @@
         android:textAppearance="@style/TextAppearance.AppCompat.Subhead" />
 
     <TextView
+        android:id="@+id/testFile"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+
+    <TextView
         android:id="@+id/occurrences"
         android:layout_width="match_parent"
         android:layout_height="wrap_content" />
