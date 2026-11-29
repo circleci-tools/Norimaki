@@ -136,7 +136,11 @@ class TestResultsClientTest : DescribeSpec({
         it("rejects a repeated pagination token") {
             client { 200 to """{"items":[],"next_page_token":"next"}""" }
                 .fetch(buildId).test().awaitDone(5, SECONDS)
-                .assertFailure(IOException::class.java, TestResults.FailurePage(emptyList(), TestResultsCursor("next", false, null)))
+                .assertFailure(
+                    IOException::class.java,
+                    TestResults.FailurePage(emptyList(), TestResultsCursor("next", false, null)),
+                    TestResults.FailurePage(emptyList())
+                )
         }
 
         it("keeps earlier passing results when the resumed page is empty") {
@@ -148,7 +152,8 @@ class TestResultsClientTest : DescribeSpec({
         it("rejects a token from before the resumed page") {
             val cursor = TestResultsCursor("last", true, TestResultsCursor("earlier", true, null))
             client { 200 to """{"items":[],"next_page_token":"earlier"}""" }
-                .fetch(buildId, cursor).test().awaitDone(5, SECONDS).assertFailure(IOException::class.java)
+                .fetch(buildId, cursor).test().awaitDone(5, SECONDS)
+                .assertFailure(IOException::class.java, TestResults.FailurePage(emptyList()))
         }
 
         it("keeps emitted failures when a later page contains invalid JSON") {
