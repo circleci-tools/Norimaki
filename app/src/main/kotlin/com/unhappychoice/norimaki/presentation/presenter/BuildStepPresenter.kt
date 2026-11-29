@@ -3,10 +3,10 @@ package com.unhappychoice.norimaki.presentation.presenter
 import com.github.unhappychoice.circleci.CircleCIAPIClientV1_1
 import com.github.unhappychoice.circleci.v1.response.Build
 import com.github.unhappychoice.circleci.v1.response.BuildStep
+import com.unhappychoice.norimaki.domain.model.BuildActionRef
 import com.unhappychoice.norimaki.domain.model.BuildId
 import com.unhappychoice.norimaki.domain.model.BuildStepId
 import com.unhappychoice.norimaki.domain.model.isFinished
-import com.unhappychoice.norimaki.domain.model.rawOutputUrl
 import com.unhappychoice.norimaki.extension.AnsiEscapeStream
 import com.unhappychoice.norimaki.extension.Utf8StreamDecoder
 import com.unhappychoice.norimaki.extension.Variable
@@ -147,7 +147,7 @@ class BuildStepPresenter internal constructor(
         progress: RawOutputProgress? = null,
         delivery: Scheduler = Schedulers.trampoline()
     ): Observable<ActionLogChunk> {
-        val actions = build.actionCompletion(buildStep)
+        val actions = buildId.actionCompletion(buildStep)
         val snapshots = if (build.isFinished() || buildStep.isFinished()) {
             Observable.just(ActionSnapshot(actions, finished = true))
         } else {
@@ -157,10 +157,10 @@ class BuildStepPresenter internal constructor(
         return pollActionOutputs(
             actions,
             snapshots,
-            { url, offset -> outputClient.fetchRawOutput(url, offset).observeOn(delivery, true) },
+            { action, offset -> outputClient.fetchRawOutput(action, offset).observeOn(delivery, true) },
             progress = progress,
             delivery = delivery,
-            fetchFinalOutput = { url, offset -> outputClient.fetchFinalRawOutput(url, offset).observeOn(delivery, true) }
+            fetchFinalOutput = { action, offset -> outputClient.fetchFinalRawOutput(action, offset).observeOn(delivery, true) }
         )
     }
 
@@ -170,7 +170,7 @@ class BuildStepPresenter internal constructor(
         }.delaySubscription(BuildPresenter.BUILD_POLLING_SECONDS, TimeUnit.SECONDS).map { build ->
             val step = stepId.resolve(build.steps)
             ActionSnapshot(
-                build.actionCompletion(step),
+                buildId.actionCompletion(step),
                 build.isFinished() || step?.isFinished() == true
             )
         }
@@ -219,18 +219,23 @@ internal fun completedActionLogs(
             .onErrorReturnItem("\n[Some output could not be loaded.]\n")
             .doOnNext { onActionOutput() }
             .filter { it.isNotEmpty() }
-            .map { ActionLogChunk(index.toString(), it) }
+            .map { ActionLogChunk(LogActionId.Completed(index), it) }
     }
 
-private fun Build.actionCompletion(step: BuildStep?): Map<String, Boolean> =
-    step?.actions.orEmpty().associate { rawOutputUrl(it) to (it.endTime != null) }
+private fun BuildId.actionCompletion(step: BuildStep?): Map<BuildActionRef, Boolean> =
+    step?.actions.orEmpty().associate { BuildActionRef(this, it.index, it.step) to (it.endTime != null) }
 
-internal data class ActionSnapshot(val actionCompletion: Map<String, Boolean>, val finished: Boolean)
+internal data class ActionSnapshot(val actionCompletion: Map<BuildActionRef, Boolean>, val finished: Boolean)
 
-internal data class ActionLogChunk(val actionId: String, val text: String)
+internal data class ActionLogChunk(val actionId: LogActionId, val text: String)
+
+internal sealed interface LogActionId {
+    data class Completed(val index: Int) : LogActionId
+    data class Live(val action: BuildActionRef) : LogActionId
+}
 
 private class StepOutputProgress {
-    val committedFormatters = mutableMapOf<String, LogChunkFormatter>()
+    val committedFormatters = mutableMapOf<LogActionId, LogChunkFormatter>()
     val pending = ArrayDeque<ActionLogChunk>()
     var step: BuildStep? = null
     var fetchComplete = false
@@ -240,34 +245,34 @@ private class StepOutputProgress {
 }
 
 internal class RawOutputProgress {
-    val actions = AtomicReference(emptyMap<String, Boolean>())
-    val caughtUpUrls = mutableSetOf<String>()
-    val decoders = mutableMapOf<String, Utf8StreamDecoder>()
-    val ansiStreams = mutableMapOf<String, AnsiEscapeStream>()
-    val finishedUrls = mutableSetOf<String>()
-    val offsets = mutableMapOf<String, Long>()
+    val actions = AtomicReference(emptyMap<BuildActionRef, Boolean>())
+    val caughtUpActions = mutableSetOf<BuildActionRef>()
+    val decoders = mutableMapOf<BuildActionRef, Utf8StreamDecoder>()
+    val ansiStreams = mutableMapOf<BuildActionRef, AnsiEscapeStream>()
+    val finishedActions = mutableSetOf<BuildActionRef>()
+    val offsets = mutableMapOf<BuildActionRef, Long>()
     val started get() = actions.get().isNotEmpty()
 
-    fun rememberActions(completion: Map<String, Boolean>) {
+    fun rememberActions(completion: Map<BuildActionRef, Boolean>) {
         val known = actions.get()
-        actions.set(known + completion.mapValues { (url, finished) -> finished || known[url] == true })
+        actions.set(known + completion.mapValues { (action, finished) -> finished || known[action] == true })
     }
 }
 
 internal fun pollActionOutputs(
-    initialActionCompletion: Map<String, Boolean>,
+    initialActionCompletion: Map<BuildActionRef, Boolean>,
     snapshots: Observable<ActionSnapshot>,
-    fetchOutput: (String, Long) -> Observable<RawOutputChunk>,
+    fetchOutput: (BuildActionRef, Long) -> Observable<RawOutputChunk>,
     scheduler: Scheduler = Schedulers.computation(),
     progress: RawOutputProgress? = null,
     delivery: Scheduler = Schedulers.trampoline(),
-    fetchFinalOutput: (String, Long) -> Observable<RawOutputChunk> = fetchOutput
+    fetchFinalOutput: (BuildActionRef, Long) -> Observable<RawOutputChunk> = fetchOutput
 ): Observable<ActionLogChunk> = Observable.defer {
     val state = progress ?: RawOutputProgress()
     state.rememberActions(initialActionCompletion)
     val decoders = state.decoders
     val ansiStreams = state.ansiStreams
-    val finishedUrls = state.finishedUrls
+    val finishedActions = state.finishedActions
     val offsets = state.offsets
     val reading = AtomicBoolean()
     val stepFinished = snapshots
@@ -278,19 +283,19 @@ internal fun pollActionOutputs(
         .takeUntil(stepFinished)
         .concatWith(Observable.just(true))
         .concatMap { finishing ->
-            val reads = state.actions.get().filterKeys { url ->
-                url !in finishedUrls && (finishing || url !in state.caughtUpUrls)
-            }.map { (url, finished) ->
+            val reads = state.actions.get().filterKeys { action ->
+                action !in finishedActions && (finishing || action !in state.caughtUpActions)
+            }.map { (action, finished) ->
                 val read = Observable.defer {
-                    val decoder = decoders.getOrPut(url) { Utf8StreamDecoder() }
-                    val offset = offsets.getOrDefault(url, 0L)
+                    val decoder = decoders.getOrPut(action) { Utf8StreamDecoder() }
+                    val offset = offsets.getOrDefault(action, 0L)
                     val fetch = if (finishing || finished) fetchFinalOutput else fetchOutput
-                    val ansiStream = ansiStreams.getOrPut(url) { AnsiEscapeStream() }
-                    val chunks = fetch(url, offset).map { chunk ->
-                        offsets[url] = offsets.getOrDefault(url, 0L) + chunk.bytes.size
+                    val ansiStream = ansiStreams.getOrPut(action) { AnsiEscapeStream() }
+                    val chunks = fetch(action, offset).map { chunk ->
+                        offsets[action] = offsets.getOrDefault(action, 0L) + chunk.bytes.size
                         val log = decoder.decode(chunk.bytes)
                         if (chunk.limitReached) {
-                            finishedUrls.add(url)
+                            finishedActions.add(action)
                             ansiStream.strip(log + decoder.finish()) + OUTPUT_LIMIT_MESSAGE
                         } else {
                             ansiStream.strip(log)
@@ -298,14 +303,14 @@ internal fun pollActionOutputs(
                     }
                     when {
                         finishing -> chunks.concatWith(Observable.fromCallable {
-                            if (finishedUrls.add(url)) ansiStream.strip(decoder.finish()) else ""
+                            if (finishedActions.add(action)) ansiStream.strip(decoder.finish()) else ""
                         })
-                        finished -> chunks.doOnComplete { state.caughtUpUrls.add(url) }
+                        finished -> chunks.doOnComplete { state.caughtUpActions.add(action) }
                         else -> chunks
                     }
                 }
                 val chunks = if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
-                chunks.filter { it.isNotEmpty() }.map { ActionLogChunk(url, it) }
+                chunks.filter { it.isNotEmpty() }.map { ActionLogChunk(LogActionId.Live(action), it) }
             }
             val batch = Observable.concatDelayError(reads)
             if (finishing) batch else batch.doOnComplete { reading.set(false) }
