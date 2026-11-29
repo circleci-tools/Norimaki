@@ -4,14 +4,20 @@ import com.github.unhappychoice.circleci.v1.response.Build
 import com.unhappychoice.norimaki.domain.model.uniqueId
 import io.reactivex.Observable
 
-internal data class OlderBuildPage(val offset: Int, val builds: List<Build>)
+internal const val OLDER_BUILD_SCAN_PAGE_LIMIT = 10L
+
+internal sealed interface OlderBuildScanResult {
+    object Incomplete : OlderBuildScanResult
+}
+
+internal data class OlderBuildPage(val offset: Int, val builds: List<Build>) : OlderBuildScanResult
 
 internal fun fetchOlderBuilds(
     fetch: (Int) -> Observable<List<Build>>,
     tail: Build,
     retainedIds: Set<String>,
     startOffset: Int
-): Observable<OlderBuildPage> = Observable.defer {
+): Observable<OlderBuildScanResult> = Observable.defer {
     val tailId = tail.uniqueId()
     var offset = startOffset
     var canRewind = startOffset > 0
@@ -32,8 +38,9 @@ internal fun fetchOlderBuilds(
             }.filter { it.uniqueId() !in retainedIds }
             OlderBuildPage(pageOffset, older) to (exhausted && !rewind)
         }
-    }.repeat()
+    }.repeat(OLDER_BUILD_SCAN_PAGE_LIMIT)
         .filter { (page, exhausted) -> page.builds.isNotEmpty() || exhausted }
         .take(1)
-        .map { (page, _) -> page }
+        .map<OlderBuildScanResult> { (page, _) -> page }
+        .defaultIfEmpty(OlderBuildScanResult.Incomplete)
 }

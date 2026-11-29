@@ -155,6 +155,49 @@ class BuildListRequestsTest : DescribeSpec({
             }
         }
 
+        it("offers a retry after bounding a scan of repeated full pages") {
+            val scheduler = TestScheduler()
+            val retained = (BUILD_LIST_PAGE_SIZE downTo 1).map { build(it, "success") }
+            val offsets = mutableListOf<Int>()
+            var repeatFirstPage = true
+            val requests = BuildListRequests(scheduler, scheduler, scheduler, { Observable.empty() }) { offset ->
+                check(offsets.size <= OLDER_BUILD_SCAN_PAGE_LIMIT)
+                offsets.add(offset)
+                Observable.just(if (repeatFirstPage) retained else retained.drop(1 + offset))
+            }
+            val builds = requests.builds.test()
+            val initialLoad = requests.start()
+            try {
+                scheduler.triggerActions()
+                offsets.clear()
+                checkNotNull(requests.loadNextPage())
+                scheduler.triggerActions()
+
+                offsets shouldBe List(OLDER_BUILD_SCAN_PAGE_LIMIT.toInt()) { it * BUILD_LIST_PAGE_SIZE }
+                builds.assertValues(emptyList(), retained)
+                requests.page.value shouldBe 1
+                requests.isLoading.value shouldBe false
+                requests.hasMore.value shouldBe true
+                requests.canRetryPage.value shouldBe true
+
+                repeatFirstPage = false
+                offsets.clear()
+                checkNotNull(requests.loadNextPage())
+                scheduler.triggerActions()
+
+                offsets shouldBe listOf(0)
+                builds.assertValues(emptyList(), retained)
+                requests.page.value shouldBe 2
+                requests.isLoading.value shouldBe false
+                requests.hasMore.value shouldBe false
+                requests.canRetryPage.value shouldBe false
+                requests.loadNextPage() shouldBe null
+            } finally {
+                initialLoad.dispose()
+                builds.dispose()
+            }
+        }
+
         it("loads every older build once after a newer build disappears") {
             val scheduler = TestScheduler()
             val apiBuilds = (40 downTo 1).map { build(it, "success") }.toMutableList()

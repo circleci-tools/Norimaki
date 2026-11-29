@@ -65,6 +65,7 @@ internal class BuildListRequests(
         val tail = current.builds.lastOrNull() ?: return requestPage(0).subscribeNext {}
         var pageOffset = anchorOffset
         val source = fetchOlderBuilds(fetch, tail, current.ids, anchorOffset)
+            .ofType(OlderBuildPage::class.java)
             .map { page ->
                 pageOffset = page.offset
                 page.builds
@@ -125,11 +126,17 @@ internal class BuildListRequests(
 
         isLoading.value = true
         return response
-            .doOnError {
-                canRetryPage.value = true
-                isLoading.value = false
-            }
+            .switchIfEmpty(Observable.defer {
+                enablePageRetry()
+                Observable.empty()
+            })
+            .doOnError { enablePageRetry() }
             .doOnDispose { isLoading.value = false }
+    }
+
+    private fun enablePageRetry() {
+        canRetryPage.value = true
+        isLoading.value = false
     }
 
     private fun merge(response: Response): Single<Update> {
