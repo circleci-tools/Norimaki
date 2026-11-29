@@ -336,21 +336,27 @@ class WorkflowPresenterTest : DescribeSpec({
             verify(exactly = 1) { client.approve("run", "request") }
         }
 
-        it("keeps the approval error when the job is missing from a partial refresh") {
-            val client = mockk<WorkflowClient> {
-                every { jobs("run") } returnsMany listOf(
-                    Single.just(WorkflowJobs(listOf(hold))),
-                    Single.just(WorkflowJobs(emptyList(), isPartial = true))
+        listOf(
+            Triple("the target job is missing", listOf(resolved.copy(id = "other")), R.string.workflow_approval_error),
+            Triple("the target job is still held", listOf(hold), R.string.workflow_approval_error),
+            Triple("the target job is resolved", listOf(resolved), R.string.workflow_approval_resolved)
+        ).forEach { (scenario, latestJobs, message) ->
+            it("reconciles an approval failure when $scenario in a partial refresh") {
+                val client = mockk<WorkflowClient> {
+                    every { jobs("run") } returnsMany listOf(
+                        Single.just(WorkflowJobs(listOf(hold))),
+                        Single.just(WorkflowJobs(latestJobs, isPartial = true))
+                    )
+                    every { approve("run", "request") } returns Completable.error(WorkflowHttpException(400))
+                }
+                val presenter = presenter(client)
+
+                presenter.approve(hold)
+
+                presenter.updates.test().values().last() shouldBe WorkflowState(
+                    latestJobs, message = message, isPartial = true
                 )
-                every { approve("run", "request") } returns Completable.error(WorkflowHttpException(400))
             }
-            val presenter = presenter(client)
-
-            presenter.approve(hold)
-
-            presenter.updates.test().values().last() shouldBe WorkflowState(
-                message = R.string.workflow_approval_error, isPartial = true
-            )
         }
 
         listOf(

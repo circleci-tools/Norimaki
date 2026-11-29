@@ -11,6 +11,7 @@ import com.unhappychoice.norimaki.extension.androidMainScheduler
 import com.unhappychoice.norimaki.extension.goTo
 import com.unhappychoice.norimaki.infrastructure.workflow.WorkflowClient
 import com.unhappychoice.norimaki.infrastructure.workflow.WorkflowHttpException
+import com.unhappychoice.norimaki.infrastructure.workflow.WorkflowJobs
 import com.unhappychoice.norimaki.presentation.presenter.core.PresenterNeedsToken
 import com.unhappychoice.norimaki.presentation.screen.APITokenScreen
 import com.unhappychoice.norimaki.presentation.screen.BuildScreen
@@ -100,7 +101,7 @@ class WorkflowPresenter(
                 pendingOutcome = null
                 state.value = WorkflowState(
                     jobs = result.jobs,
-                    message = outcome?.let { approvalMessage(it, result.jobs.takeUnless { result.isPartial }) },
+                    message = outcome?.let { approvalMessage(it, result) },
                     isPartial = result.isPartial
                 )
             }, {
@@ -113,14 +114,18 @@ class WorkflowPresenter(
         jobsRequest.set(request)
     }
 
-    private fun approvalMessage(outcome: WorkflowApprovalOutcome, jobs: List<WorkflowJob>? = null): Int = when {
+    private fun approvalMessage(outcome: WorkflowApprovalOutcome, result: WorkflowJobs? = null): Int = when {
         outcome.error == null -> R.string.workflow_approval_submitted
         (outcome.error as? WorkflowHttpException)?.status in listOf(401, 403) ->
             R.string.workflow_approval_permission
-        jobs != null && jobs.none {
-            it.id == outcome.job.id && it.pendingApprovalId == outcome.job.pendingApprovalId
-        } -> R.string.workflow_approval_resolved
+        result != null && holdResolved(outcome.job, result) -> R.string.workflow_approval_resolved
         else -> R.string.workflow_approval_error
+    }
+
+    private fun holdResolved(job: WorkflowJob, result: WorkflowJobs): Boolean {
+        val matchingJobs = result.jobs.filter { it.id == job.id }
+        return (!result.isPartial || matchingJobs.isNotEmpty()) &&
+            matchingJobs.none { it.pendingApprovalId == job.pendingApprovalId }
     }
 }
 
