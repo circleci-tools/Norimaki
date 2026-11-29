@@ -76,18 +76,23 @@ class BuildStepPresenter internal constructor(
         canRetryStepLoad.value = false
         if (!progress.fetchComplete) logSearchAvailable.value = false
         val display = androidMainScheduler()
-        val formatter = progress.formatter.copy()
+        val formatters = progress.committedFormatters.toMutableMap()
         val output = if (progress.fetchComplete) Observable.empty() else fetchStepOutput(client, outputClient, progress, display)
         // Fetch progress includes pending chunks. Replay those chunks if delivery is cancelled.
         return Observable.fromIterable(progress.pending.toList())
             .concatWith(output)
             .observeOn(outputFormattingScheduler(), true)
-            .map { formatChunk(formatter, it) to formatter.copy() }
+            .map { chunk ->
+                val formatter = formatters[chunk.actionId]?.copy() ?: LogChunkFormatter()
+                val lines = formatChunk(formatter, chunk.text)
+                formatters[chunk.actionId] = formatter
+                Triple(chunk.actionId, lines, formatter)
+            }
             .observeOn(display, true)
             .subscribeBy(
-                onNext = { (lines, nextFormatter) ->
+                onNext = { (actionId, lines, nextFormatter) ->
                     progress.pending.removeFirst()
-                    progress.formatter = nextFormatter
+                    progress.committedFormatters[actionId] = nextFormatter
                     log.append(lines)
                 },
                 onComplete = {
@@ -106,7 +111,7 @@ class BuildStepPresenter internal constructor(
         outputClient: BuildOutputClient,
         progress: StepOutputProgress,
         display: Scheduler
-    ): Observable<String> = pollBuildStep(stepId, previousStep = progress.step) { buildId.load(client) }
+    ): Observable<ActionLogChunk> = pollBuildStep(stepId, previousStep = progress.step) { buildId.load(client) }
         .subscribeOnIoObserveOnUI()
         .doOnError { canRetryStepLoad.value = true }
         .concatMap { (build, step) ->
@@ -125,9 +130,10 @@ class BuildStepPresenter internal constructor(
         step: BuildStep,
         outputClient: BuildOutputClient,
         progress: StepOutputProgress
-    ): Observable<String> =
+    ): Observable<ActionLogChunk> =
         completedActionLogs(
-            step.actions.mapNotNull { it.outputUrl }.drop(progress.completedActions),
+            step.actions.mapNotNull { it.outputUrl },
+            completedActions = progress.completedActions,
             onActionOutput = { progress.completedActions++ }
         ) { url ->
             Observable.defer { outputClient.fetchOutput(url) }.subscribeOnIoObserveOnUI()
@@ -140,7 +146,7 @@ class BuildStepPresenter internal constructor(
         outputClient: BuildOutputClient,
         progress: RawOutputProgress? = null,
         delivery: Scheduler = Schedulers.trampoline()
-    ): Observable<String> {
+    ): Observable<ActionLogChunk> {
         val actions = build.actionCompletion(buildStep)
         val snapshots = if (build.isFinished() || buildStep.isFinished()) {
             Observable.just(ActionSnapshot(actions, finished = true))
@@ -202,16 +208,18 @@ internal fun pollBuildStep(
 
 internal fun completedActionLogs(
     outputUrls: List<String>,
+    completedActions: Int = 0,
     onActionOutput: () -> Unit = {},
     fetchOutput: (String) -> Observable<String>
-): Observable<String> =
-    Observable.fromIterable(outputUrls).concatMap { url ->
+): Observable<ActionLogChunk> =
+    Observable.fromIterable(outputUrls.withIndex().drop(completedActions)).concatMap { (index, url) ->
         val ansiStream = AnsiEscapeStream()
         Observable.defer { fetchOutput(url) }
             .map(ansiStream::strip)
             .onErrorReturnItem("\n[Some output could not be loaded.]\n")
             .doOnNext { onActionOutput() }
             .filter { it.isNotEmpty() }
+            .map { ActionLogChunk(index.toString(), it) }
     }
 
 private fun Build.actionCompletion(step: BuildStep?): Map<String, Boolean> =
@@ -219,9 +227,11 @@ private fun Build.actionCompletion(step: BuildStep?): Map<String, Boolean> =
 
 internal data class ActionSnapshot(val actionCompletion: Map<String, Boolean>, val finished: Boolean)
 
+internal data class ActionLogChunk(val actionId: String, val text: String)
+
 private class StepOutputProgress {
-    var formatter = LogChunkFormatter()
-    val pending = ArrayDeque<String>()
+    val committedFormatters = mutableMapOf<String, LogChunkFormatter>()
+    val pending = ArrayDeque<ActionLogChunk>()
     var step: BuildStep? = null
     var fetchComplete = false
     var renderComplete = false
@@ -252,7 +262,7 @@ internal fun pollActionOutputs(
     progress: RawOutputProgress? = null,
     delivery: Scheduler = Schedulers.trampoline(),
     fetchFinalOutput: (String, Long) -> Observable<RawOutputChunk> = fetchOutput
-): Observable<String> = Observable.defer {
+): Observable<ActionLogChunk> = Observable.defer {
     val state = progress ?: RawOutputProgress()
     state.rememberActions(initialActionCompletion)
     val decoders = state.decoders
@@ -294,9 +304,10 @@ internal fun pollActionOutputs(
                         else -> chunks
                     }
                 }
-                if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
+                val chunks = if (finishing) read else read.onErrorResumeNext(Observable.empty<String>())
+                chunks.filter { it.isNotEmpty() }.map { ActionLogChunk(url, it) }
             }
-            val batch = Observable.concatDelayError(reads).filter { it.isNotEmpty() }
+            val batch = Observable.concatDelayError(reads)
             if (finishing) batch else batch.doOnComplete { reading.set(false) }
         }
 }

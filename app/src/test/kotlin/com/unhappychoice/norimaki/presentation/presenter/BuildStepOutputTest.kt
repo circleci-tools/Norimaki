@@ -21,7 +21,7 @@ class BuildStepOutputTest : DescribeSpec({
             val available = logs.mapValues { (_, lines) -> lines.first() }.toMutableMap()
             val observer = pollActionOutputs(logs.keys.associateWith { false }, finished, { url, offset ->
                 Observable.just(RawOutputChunk(available.getValue(url).toByteArray().drop(offset.toInt()).toByteArray()))
-            }, scheduler).test()
+            }, scheduler).map { it.text }.test()
 
             observer.assertValues("one\n", "action two\n").assertNotComplete()
             logs.forEach { (url, lines) -> available[url] = lines.take(2).joinToString("") }
@@ -50,7 +50,7 @@ class BuildStepOutputTest : DescribeSpec({
             }, scheduler, fetchFinalOutput = { url, offset ->
                 requests += url to offset
                 Observable.just(RawOutputChunk(" done".toByteArray()))
-            }).test()
+            }).map { it.text }.test()
 
             observer.assertValues("prefix" + OUTPUT_LIMIT_MESSAGE).assertNotComplete()
             finished.onNext(ActionSnapshot(mapOf("capped" to false, "other" to false), finished = false))
@@ -83,12 +83,12 @@ class BuildStepOutputTest : DescribeSpec({
                 }
             )
 
-            val active = logs.test()
+            val active = logs.map { it.text }.test()
             scheduler.triggerActions()
             active.assertValue("first")
             active.dispose()
 
-            val resumed = logs.test()
+            val resumed = logs.map { it.text }.test()
             scheduler.advanceTimeBy(2, TimeUnit.SECONDS)
             resumed.assertNoValues()
             snapshots.onNext(ActionSnapshot(emptyMap(), finished = true))
@@ -114,7 +114,7 @@ class BuildStepOutputTest : DescribeSpec({
                     }
                     Observable.just(chunk)
                 }
-            ).test()
+            ).map { it.text }.test()
 
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
 
@@ -134,7 +134,7 @@ class BuildStepOutputTest : DescribeSpec({
             }, TestScheduler(), fetchFinalOutput = { url, offset ->
                 finalOffsets += url to offset
                 Observable.just(RawOutputChunk(logs.getValue(url).drop(offset.toInt()).toByteArray()))
-            }).test()
+            }).map { it.text }.test()
 
             observer.assertNoValues().assertNotComplete()
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))
@@ -157,7 +157,7 @@ class BuildStepOutputTest : DescribeSpec({
                 val parts = chunks.getValue(url)
                 offset shouldBe parts.take(2).sumOf { it.size.toLong() }
                 Observable.just(RawOutputChunk(parts.last()))
-            }).test()
+            }).map { it.text }.test()
 
             observer.assertValues("before ", "other output\n").assertNotComplete()
             poll++
@@ -181,7 +181,7 @@ class BuildStepOutputTest : DescribeSpec({
             }, TestScheduler(), fetchFinalOutput = { url, offset ->
                 finalOffsets += url to offset
                 Observable.just(RawOutputChunk("$url done\n".toByteArray()))
-            }).test()
+            }).map { it.text }.test()
 
             observer.assertResult("first\n", "second\n", "first done\n", "second done\n")
             requestedOffsets shouldBe listOf("first" to 0L, "second" to 0L)
@@ -201,7 +201,7 @@ class BuildStepOutputTest : DescribeSpec({
             }, scheduler, fetchFinalOutput = { _, offset ->
                 finalOffsets += offset
                 Observable.just(RawOutputChunk(log.substring(offset.toInt()).toByteArray()))
-            }).test()
+            }).map { it.text }.test()
 
             scheduler.advanceTimeTo(61, TimeUnit.SECONDS)
             finished.onNext(ActionSnapshot(emptyMap(), finished = true))

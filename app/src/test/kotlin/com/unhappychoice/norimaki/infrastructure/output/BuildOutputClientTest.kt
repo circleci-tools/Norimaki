@@ -189,7 +189,7 @@ class BuildOutputClientTest : DescribeSpec({
                 }
                 val observer = pollActionOutputs(mapOf(url to false), finished, client::fetchRawOutput, scheduler) { outputUrl, start ->
                     client.fetchFinalRawOutput(outputUrl, start, scheduler)
-                }.test()
+                }.map { it.text }.test()
 
                 observer.assertValues(live).assertNotComplete()
                 finished.onNext(ActionSnapshot(emptyMap(), finished = true))
@@ -319,7 +319,8 @@ class BuildOutputClientTest : DescribeSpec({
                 val body = if (ranges.size == 1) "abc" else "abcdef"
                 response(request, 200, body)
             }
-            val observer = pollActionOutputs(mapOf(url to false), Observable.never(), client::fetchRawOutput, scheduler).test()
+            val observer = pollActionOutputs(mapOf(url to false), Observable.never(), client::fetchRawOutput, scheduler)
+                .map { it.text }.test()
 
             try {
                 scheduler.advanceTimeBy(2, SECONDS)
