@@ -8,9 +8,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.PopupMenu
 import android.widget.TextView
-import androidx.appcompat.app.ActionBar
 import androidx.appcompat.app.AlertDialog
 import com.github.unhappychoice.circleci.v1.response.Build
+import com.unhappychoice.norimaki.BackTestApplication
 import com.unhappychoice.norimaki.MainActivity
 import com.unhappychoice.norimaki.domain.model.ProjectId
 import com.unhappychoice.norimaki.R
@@ -118,27 +118,34 @@ class BuildViewTest {
     }
 
     @Test
-    fun showsTheLoadedBuildTitleAndEnablesTestResults() = withBuildView { _, view ->
-        val actionBar = mockk<ActionBar>(relaxed = true)
-        val host = mockk<MainActivity> { every { supportActionBar } returns actionBar }
-        every { presenter.activity } returns host
-        val build = mockk<Build> {
-            every { branch } returns "main"
-            every { buildNum } returns 42
-            every { vcsRevision } returns "abcdef123"
+    @Config(application = BackTestApplication::class)
+    fun showsTheLoadedBuildTitleAndEnablesTestResults() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val host = controller.get()
+            every { presenter.activity } returns host
+            val view = createBuildView(host)
+            host.binding.containerView.apply {
+                removeAllViews()
+                addView(view)
+            }
+            val build = mockk<Build> {
+                every { branch } returns "main"
+                every { buildNum } returns 42
+                every { vcsRevision } returns "abcdef123"
+            }
+
+            val testResults = view.findViewById<View>(R.id.testResults)
+            assertFalse(testResults.isEnabled)
+
+            view.showBuild(build)
+
+            assertTrue(testResults.isEnabled)
+            assertTrue(testResults.performClick())
+            verify(exactly = 1) { presenter.goToTestResultsScreen() }
+
+            assertEquals("main #42 (abcdef)", view.screenTitle)
+            assertEquals(view.screenTitle, host.supportActionBar?.title)
         }
-
-        val testResults = view.findViewById<View>(R.id.testResults)
-        assertFalse(testResults.isEnabled)
-
-        view.showBuild(build)
-
-        assertTrue(testResults.isEnabled)
-        assertTrue(testResults.performClick())
-        verify(exactly = 1) { presenter.goToTestResultsScreen() }
-
-        assertEquals("main #42 (abcdef)", view.screenTitle)
-        verify { actionBar.title = "main #42 (abcdef)" }
     }
 
     @Test
@@ -238,10 +245,15 @@ class BuildViewTest {
     private fun withBuildView(check: (Activity, BuildView) -> Unit) {
         Robolectric.buildActivity(Activity::class.java).use { controller ->
             val activity = controller.setup().get().apply { setTheme(R.style.AppTheme) }
-            val view = activity.layoutInflater.inflate(R.layout.build_view, null) as BuildView
-            view.di = DI { bind<BuildPresenter>() with singleton { presenter } }
+            val view = createBuildView(activity)
             activity.setContentView(view)
             check(activity, view)
         }
+    }
+
+    private fun createBuildView(activity: Activity): BuildView {
+        val view = activity.layoutInflater.inflate(R.layout.build_view, null) as BuildView
+        view.di = DI { bind<BuildPresenter>() with singleton { presenter } }
+        return view
     }
 }

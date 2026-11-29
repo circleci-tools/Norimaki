@@ -114,7 +114,7 @@ class CompletedStepLogsTest {
         val urls = listOf("first", "failed", "last").map { "https://circleci.com/$it" }
 
         completedActionLogs(urls, fetchOutput = outputClient("token")::fetchOutput)
-            .test()
+            .map { it.text }.test()
             .assertResult("first output", "\n[Some output could not be loaded.]\n", "last output")
     }
 
