@@ -82,6 +82,14 @@ class WorkflowViewTest {
             assertTrue(jobs.isEnabled)
             assertTrue(refresh.isEnabled)
             assertEquals(View.GONE, progress.visibility)
+            states.onNext(WorkflowState(isPartial = true))
+            assertEquals(activity.getString(R.string.workflow_jobs_partial), message.text.toString())
+
+            states.onNext(WorkflowState(jobs = listOf(build), isPartial = true))
+            assertEquals(View.VISIBLE, message.visibility)
+            assertEquals(activity.getString(R.string.workflow_jobs_partial), message.text.toString())
+            assertEquals(1, jobs.adapter.count)
+
             states.onNext(WorkflowState(jobs = listOf(build, resolved)))
             assertEquals(View.GONE, message.visibility)
             val adapter = jobs.adapter
