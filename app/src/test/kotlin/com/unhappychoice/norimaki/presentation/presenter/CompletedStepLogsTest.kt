@@ -56,7 +56,7 @@ class CompletedStepLogsTest {
         val presenter = BuildStepPresenter({ formatting }, { formatter, chunk ->
             formattingThreads.add(Thread.currentThread())
             formatter.format(chunk)
-        }, ::outputClient).apply {
+        }, createOutputClient = ::outputClient).apply {
             di = DI {
                 bind<BuildId>() with singleton { BuildId("github", "owner", "repo", 42) }
                 bind<BuildStepId>() with singleton { BuildStepId(null, legacyName = step.name) }

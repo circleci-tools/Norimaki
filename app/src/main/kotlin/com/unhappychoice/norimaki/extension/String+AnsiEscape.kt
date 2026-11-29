@@ -14,6 +14,8 @@ fun String.replaceAnsiColorCodeToHtml(): String =
 internal class AnsiEscapeStream {
     private var pending = ""
 
+    fun copy(): AnsiEscapeStream = AnsiEscapeStream().also { it.pending = pending }
+
     fun strip(chunk: String): String {
         val input = pending + chunk
         pending = ""
