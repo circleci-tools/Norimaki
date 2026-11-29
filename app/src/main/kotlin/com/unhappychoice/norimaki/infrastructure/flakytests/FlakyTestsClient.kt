@@ -43,13 +43,18 @@ internal class FlakyTestsClient(
             .groupBy { it.testIdentity() }
             .map { (identity, rows) ->
                 val occurrences = rows.sumOf { it.get("times-flaked").asInt }
-                FlakyTestSummary(identity.testName, identity.className, occurrences)
+                FlakyTestSummary(identity.testName, identity.className, occurrences, identity.file)
             }
             .sortedByDescending { it.occurrences }
     }
 }
 
-internal data class FlakyTestSummary(val testName: String, val className: String?, val occurrences: Int)
+internal data class FlakyTestSummary(
+    val testName: String,
+    val className: String?,
+    val occurrences: Int,
+    val file: String? = null
+)
 
 private data class TestIdentity(val testName: String, val className: String?, val file: String?)
 
