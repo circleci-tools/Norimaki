@@ -19,6 +19,7 @@ import com.unhappychoice.norimaki.presentation.screen.core.Screen
 import flow.Flow
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import io.reactivex.Observable
 import io.reactivex.plugins.RxJavaPlugins
 import io.reactivex.schedulers.Schedulers
@@ -72,6 +73,8 @@ class BuildRebuildViewTest {
             retried.onNext(build)
             retried.onComplete()
             assertReturnedToBuildList(activity)
+            verify(exactly = 2) { api.retryBuild("github", "owner", "repo", 123) }
+            verify(exactly = 0) { api.deleteCache(any(), any(), any()) }
         }
     }
 
@@ -87,12 +90,15 @@ class BuildRebuildViewTest {
             view.confirmCacheClearAndRebuild()
             failed.onError(IllegalStateException("Cache deletion failed"))
             assertRebuildError(activity, error)
+            verify(exactly = 0) { api.retryBuild(any(), any(), any(), any()) }
 
             view.confirmCacheClearAndRebuild()
             assertEquals(View.GONE, error.visibility)
             retried.onNext(Unit)
             retried.onComplete()
             assertReturnedToBuildList(activity)
+            verify(exactly = 2) { api.deleteCache("github", "owner", "repo") }
+            verify(exactly = 1) { api.retryBuild("github", "owner", "repo", 123) }
         }
     }
 
