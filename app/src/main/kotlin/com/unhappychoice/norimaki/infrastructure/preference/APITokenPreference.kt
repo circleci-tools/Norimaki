@@ -14,30 +14,26 @@ import javax.crypto.spec.GCMParameterSpec
 
 class APITokenPreference internal constructor(
     private val preferences: SharedPreferences,
-    private val secretKey: SecretKey?
+    loadKey: () -> SecretKey = ::loadOrGenerateKey
 ) {
     constructor(context: Context) : this(
-        context.getSharedPreferences(API_TOKEN_PREFERENCE_NAME, Context.MODE_PRIVATE),
-        loadOrGenerateKey()
+        context.getSharedPreferences(API_TOKEN_PREFERENCE_NAME, Context.MODE_PRIVATE)
     )
+
+    private val secretKey by lazy(loadKey)
 
     var token: String
         get() {
             val stored = synchronized(preferences) { preferences.getString(TOKEN_KEY, null) } ?: return ""
-            val key = secretKey ?: return stored
             return try {
-                decrypt(stored, key)
+                decrypt(stored, secretKey)
             } catch (e: Exception) {
-                // Stored data can no longer be decrypted (Keystore key lost/invalidated, or
-                // it predates encryption). Treat it as absent so TokenVerification.REQUIRED
-                // simply asks the user to re-enter their token instead of crashing.
+                // Treat an unavailable key or unreadable token as absent so the user can sign in again.
                 ""
             }
         }
         set(value) {
-            val key = secretKey
-            val toStore = if (key == null) value else encrypt(value, key)
-            saveToken(toStore)
+            saveToken(encrypt(value, secretKey))
         }
 
     private fun saveToken(stored: String) {
@@ -69,14 +65,9 @@ class APITokenPreference internal constructor(
     }
 
     companion object {
-        private fun loadOrGenerateKey(): SecretKey? = try {
+        private fun loadOrGenerateKey(): SecretKey {
             val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
-            (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: generateKey()
-        } catch (e: Exception) {
-            // No Keystore provider on this device/environment. Falling back to storing the
-            // token as-is keeps the app usable; on every real Android device (minSdk 23+)
-            // AndroidKeyStore is always available, so this only happens off-device.
-            null
+            return (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: generateKey()
         }
 
         private fun generateKey(): SecretKey {
