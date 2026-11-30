@@ -35,6 +35,11 @@ to try again; no other action is needed.
 
 The log request itself failed; tap **Retry** on the step to try again.
 
+### `[Some output could not be loaded.]`
+
+If you see this message in a completed step, the action logs that loaded successfully remain
+visible. Go back to the build details and tap the same step to fetch its output again.
+
 ## Test results
 
 ### "Could not load test results." / "Test results are incomplete. Some pages could not be loaded."
