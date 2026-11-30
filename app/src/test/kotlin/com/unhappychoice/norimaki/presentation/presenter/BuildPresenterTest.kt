@@ -471,6 +471,37 @@ class BuildPresenterTest : DescribeSpec({
             verify(exactly = 0) { api.cancelBuild(any(), any(), any(), any()) }
         }
 
+        it("dispatches a submitted cancellation once after the view detaches") {
+            initialBuild.onNext(pollResult(step("https://example.com/output")))
+            val io = TestScheduler()
+            RxJavaPlugins.setIoSchedulerHandler { io }
+
+            presenter.cancel()
+            presenter.cancel()
+            presenter.dropView(view)
+            verify(exactly = 0) { api.cancelBuild(any(), any(), any(), any()) }
+
+            io.triggerActions()
+            verify(exactly = 1) { api.cancelBuild("github", "owner", "repo", 123) }
+            cancelBuild.onNext(mockk())
+            cancelBuild.onComplete()
+            io.triggerActions()
+            verify(exactly = 1) { api.getBuild("github", "owner", "repo", 123) }
+        }
+
+        it("does not dispatch a queued cancellation after its session ends") {
+            initialBuild.onNext(pollResult(step("https://example.com/output")))
+            val io = TestScheduler()
+            RxJavaPlugins.setIoSchedulerHandler { io }
+
+            presenter.cancel()
+            presenter.dropView(view)
+            session.replace("replacement-token").test().assertComplete()
+
+            io.triggerActions()
+            verify(exactly = 0) { api.cancelBuild(any(), any(), any(), any()) }
+        }
+
         it("blocks cancellation when the session changes") {
             initialBuild.onNext(pollResult(step("https://example.com/output")))
             session.replace("replacement-token").test().assertComplete()

@@ -102,7 +102,7 @@ internal class ArtifactDestination(private val resolver: ContentResolver, privat
     fun claim(): Boolean = pending.compareAndSet(true, false)
 
     fun discard() {
-        if (claim()) delete()
+        if (claim()) Schedulers.io().scheduleDirect(::delete)
     }
 
     fun delete() {

@@ -24,7 +24,7 @@ class APITokenPreference internal constructor(
 
     var token: String
         get() {
-            val stored = synchronized(preferences) { preferences.getString(TOKEN_KEY, null) } ?: return ""
+            val stored = readStoredToken() ?: return ""
             return try {
                 decrypt(stored, secretKey)
             } catch (e: Exception) {
@@ -35,6 +35,17 @@ class APITokenPreference internal constructor(
         set(value) {
             saveToken(encrypt(value, secretKey))
         }
+
+    private fun readStoredToken(): String? = synchronized(preferences) {
+        val stored = preferences.getString(TOKEN_KEY, null) ?: return@synchronized null
+        if (IV_SEPARATOR in stored) return@synchronized stored
+
+        if (!preferences.edit().remove(TOKEN_KEY).commit()) {
+            // A failed commit removes the in-memory entry. Restore it so the next read can retry.
+            preferences.edit().putString(TOKEN_KEY, stored).commit()
+        }
+        null
+    }
 
     private fun saveToken(stored: String) {
         synchronized(preferences) {
