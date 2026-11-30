@@ -27,6 +27,7 @@ class TestResultsPresenter : PresenterNeedsToken<TestResultsView>() {
         val verified = account ?: return
         val view = view ?: return
         bag.clear()
+        if (nextCursor == null) view.clearResults()
         view.showLoading()
         createClient(verified.token).fetch(buildId, nextCursor)
             .observeOn(androidMainScheduler(), true)

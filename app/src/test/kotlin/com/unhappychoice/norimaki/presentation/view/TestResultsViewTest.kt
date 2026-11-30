@@ -162,13 +162,44 @@ class TestResultsViewTest {
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(listOf(null, "second", "second", "third"), requests)
             assertEquals(adapter, list.adapter)
-            val names = (0 until adapter.itemCount).map { position ->
-                val holder = adapter.onCreateViewHolder(list, adapter.getItemViewType(position))
-                adapter.onBindViewHolder(holder, position)
-                holder.itemView.findViewById<TextView>(R.id.testName).text.toString()
-            }
-            assertEquals(listOf("first", "second", "third"), names)
+            assertEquals(listOf("first", "second", "third"), failureNames(view))
             assertEquals(View.GONE, view.findViewById<TextView>(R.id.status).visibility)
+        }
+    }
+
+    @Test
+    fun displaysFailuresOnceAndStopsWhenTheContinuationTokenRepeats() {
+        val requests = mutableListOf<String?>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val cursor = request.url.queryParameter("page-token")
+            requests.add(cursor)
+            val name = when (cursor) {
+                null -> "first"
+                "next" -> "second"
+                else -> error("Unexpected page request")
+            }
+            check(requests.size <= 4) { "Unexpected extra page request" }
+            val body = """{"items":[{"result":"failure","name":"$name"}],"next_page_token":"next"}"""
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+
+        withClient({ TestResultsClient(it, http) }) { view ->
+            scheduler.triggerActions()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(null, "next"), requests)
+            assertEquals(listOf("first", "second"), failureNames(view))
+            assertStatus(view, R.string.test_results_incomplete)
+
+            val retry = view.findViewById<Button>(R.id.retry)
+            assertEquals(View.VISIBLE, retry.visibility)
+            retry.performClick()
+            scheduler.triggerActions()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(null, "next", null, "next"), requests)
+            assertEquals(listOf("first", "second"), failureNames(view))
+            assertStatus(view, R.string.test_results_incomplete)
         }
     }
 
@@ -413,6 +444,16 @@ class TestResultsViewTest {
             container.addView(view)
             shadowOf(Looper.getMainLooper()).idle()
             verify(view)
+        }
+    }
+
+    private fun failureNames(view: TestResultsView): List<String> {
+        val list = view.findViewById<RecyclerView>(R.id.failures)
+        val adapter = list.adapter as TestFailureAdapter
+        return (0 until adapter.itemCount).map { position ->
+            val holder = adapter.onCreateViewHolder(list, adapter.getItemViewType(position))
+            adapter.onBindViewHolder(holder, position)
+            holder.itemView.findViewById<TextView>(R.id.testName).text.toString()
         }
     }
 
