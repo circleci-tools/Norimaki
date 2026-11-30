@@ -13,6 +13,7 @@ import io.reactivex.subjects.SingleSubject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -46,12 +47,64 @@ class APITokenPreferenceTest {
     }
 
     @Test
-    fun treatsUndecryptableStoredDataAsNoTokenInsteadOfCrashing() {
-        val preferences = fakeSharedPreferences()
-        preferences.edit().putString(TOKEN_KEY, "not-a-valid-ciphertext").apply()
-        val preference = APITokenPreference(preferences, ::generateAesKey)
+    fun removesTheLegacyPlaintextTokenFromDiskDuringSessionRestore() {
+        val application = RuntimeEnvironment.getApplication()
+        val preferences = application.getSharedPreferences(API_TOKEN_PREFERENCE_NAME, 0)
+        val legacyToken = "legacy-dummy-token"
+        assertTrue(preferences.edit().putString(TOKEN_KEY, legacyToken).commit())
+        val preferenceFile = File(application.dataDir, "shared_prefs/$API_TOKEN_PREFERENCE_NAME.xml")
+        val session = sessionUsing(APITokenPreference(preferences) { error("No encryption key needed") })
 
-        assertEquals("", preference.token)
+        session.restore().test().assertFailureAndMessage(IllegalArgumentException::class.java, "Enter an API token")
+
+        assertFalse(session.hasVerifiedSession)
+        assertFalse(preferences.contains(TOKEN_KEY))
+        assertFalse(preferenceFile.readText().contains(legacyToken))
+    }
+
+    @Test
+    fun retriesLegacyPlaintextRemovalAfterAFailedCommit() {
+        val legacyToken = "legacy-dummy-token"
+        var inMemoryToken: String? = legacyToken
+        var onDiskToken: String? = legacyToken
+        val preferences = mockk<SharedPreferences>()
+        val removal = mockk<SharedPreferences.Editor>()
+        val rollback = mockk<SharedPreferences.Editor>()
+        every { preferences.getString(TOKEN_KEY, null) } answers { inMemoryToken }
+        every { preferences.edit() } returnsMany listOf(removal, rollback, removal)
+        every { removal.remove(TOKEN_KEY) } returns removal
+        every { removal.commit() } answers {
+            inMemoryToken = null
+            false
+        } andThenAnswer {
+            inMemoryToken = null
+            onDiskToken = null
+            true
+        }
+        every { rollback.putString(TOKEN_KEY, legacyToken) } returns rollback
+        every { rollback.commit() } answers {
+            inMemoryToken = legacyToken
+            false
+        }
+        val session = sessionUsing(APITokenPreference(preferences) { error("No encryption key needed") })
+
+        session.restore().test().assertFailureAndMessage(IllegalArgumentException::class.java, "Enter an API token")
+        assertEquals(legacyToken, onDiskToken)
+
+        val freshSession = sessionUsing(APITokenPreference(preferences) { error("No encryption key needed") })
+        freshSession.restore().test().assertFailureAndMessage(IllegalArgumentException::class.java, "Enter an API token")
+        assertEquals(null, onDiskToken)
+    }
+
+    @Test
+    fun preservesEncryptedTokenWhenTheKeyIsUnavailableDuringRestore() {
+        val preferences = fakeSharedPreferences()
+        val key = generateAesKey()
+        val preference = APITokenPreference(preferences) { key }.apply { token = "saved-token" }
+        val unavailable = sessionUsing(APITokenPreference(preferences) { throw UnrecoverableKeyException() })
+
+        unavailable.restore().test().assertFailureAndMessage(IllegalArgumentException::class.java, "Enter an API token")
+        sessionUsing(preference).restore().test().assertComplete().assertValue { it.token == "saved-token" }
     }
 
     @Test
