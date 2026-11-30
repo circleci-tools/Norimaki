@@ -10,7 +10,11 @@ internal sealed interface OlderBuildScanResult {
     object Incomplete : OlderBuildScanResult
 }
 
-internal data class OlderBuildPage(val offset: Int, val builds: List<Build>) : OlderBuildScanResult
+internal data class OlderBuildPage(
+    val offset: Int,
+    val builds: List<Build>,
+    val exhausted: Boolean
+) : OlderBuildScanResult
 
 internal fun fetchOlderBuilds(
     fetch: (Int) -> Observable<List<Build>>,
@@ -36,11 +40,11 @@ internal fun fetchOlderBuilds(
                 anchor >= 0 -> page.drop(anchor + 1)
                 else -> page.filter { compareValues(it.queuedAt, tail.queuedAt) <= 0 }
             }.filter { it.uniqueId() !in retainedIds }
-            OlderBuildPage(pageOffset, older) to (exhausted && !rewind)
+            OlderBuildPage(pageOffset, older, exhausted && !rewind)
         }
     }.repeat(OLDER_BUILD_SCAN_PAGE_LIMIT)
-        .filter { (page, exhausted) -> page.builds.isNotEmpty() || exhausted }
+        .filter { it.builds.isNotEmpty() || it.exhausted }
         .take(1)
-        .map<OlderBuildScanResult> { (page, _) -> page }
+        .cast(OlderBuildScanResult::class.java)
         .defaultIfEmpty(OlderBuildScanResult.Incomplete)
 }

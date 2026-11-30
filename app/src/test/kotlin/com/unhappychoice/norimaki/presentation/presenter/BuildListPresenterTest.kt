@@ -597,16 +597,16 @@ class BuildListPresenterTest : DescribeSpec({
 
         it("keeps refreshed build details when an older page arrives late") {
             val api = mockk<CircleCIAPIClientV1_1>()
-            val newest = build(3)
+            val newest = (21 downTo 3).map { build(it) }
             val running = build(1, state = "running")
             val finished = build(1)
             val unseen = build(0)
             val latePage = PublishSubject.create<List<Build>>()
             every { api.pageAt(0) } returnsMany listOf(
-                Observable.just(listOf(newest)),
-                Observable.just(listOf(newest, running)),
+                Observable.just(newest),
+                Observable.just(newest + running),
                 latePage,
-                Observable.just(listOf(newest))
+                Observable.just(newest)
             )
             every { api.getBuild("github", "owner", "repo", 1) } returns Observable.just(finished)
             val presenter = presenter(api)
@@ -616,14 +616,14 @@ class BuildListPresenterTest : DescribeSpec({
                 scheduler.triggerActions()
                 presenter.getBuilds()
                 scheduler.triggerActions()
-                builds.assertValues(emptyList(), listOf(newest), listOf(newest, running))
+                builds.assertValues(emptyList(), newest, newest + running)
                 presenter.getBuilds()
                 scheduler.triggerActions()
                 latePage.hasObservers() shouldBe true
 
                 startPolling(presenter)
                 advanceRefresh()
-                builds.assertValueAt(3, listOf(newest, finished))
+                builds.assertValueAt(3, newest + finished)
                 advanceRefresh()
 
                 builds.assertValueCount(4)
@@ -634,7 +634,7 @@ class BuildListPresenterTest : DescribeSpec({
                 latePage.onNext(listOf(running, unseen))
                 latePage.onComplete()
                 scheduler.triggerActions()
-                builds.assertValueAt(4, listOf(newest, finished, unseen))
+                builds.assertValueAt(4, newest + listOf(finished, unseen))
                 presenter.page.value shouldBe 3
             } finally {
                 builds.dispose()
@@ -730,7 +730,7 @@ class BuildListPresenterTest : DescribeSpec({
             val older = build(1)
             val inFlight = PublishSubject.create<List<Build>>()
             every { api.pageAt(0) } returnsMany listOf(
-                Observable.just(listOf(newest)), inFlight, Observable.just(listOf(newest, older))
+                Observable.just(listOf(newest)), inFlight
             )
             val presenter = presenter(api)
             scheduler.triggerActions()
@@ -748,7 +748,7 @@ class BuildListPresenterTest : DescribeSpec({
             presenter.getBuilds()
             scheduler.triggerActions()
             presenter.hasMore.value shouldBe false
-            verify(exactly = 3) { api.pageAt(0) }
+            verify(exactly = 2) { api.pageAt(0) }
         }
 
         it("cancels pagination on detach and starts a fresh list on reattach") {
@@ -784,7 +784,7 @@ class BuildListPresenterTest : DescribeSpec({
             presenter.builds.take(1).test().assertResult(listOf(refreshed))
         }
 
-        it("merges pages and stops requesting builds after an empty page") {
+        it("merges pages and stops requesting builds after a short final page") {
             val api = mockk<CircleCIAPIClientV1_1>()
             val latest = build(2)
             val older = build(1)
@@ -802,7 +802,7 @@ class BuildListPresenterTest : DescribeSpec({
 
             builds.values().last().toSet() shouldBe setOf(latest, older)
             presenter.hasMore.value shouldBe false
-            verify(exactly = 3) { api.pageAt(0) }
+            verify(exactly = 2) { api.pageAt(0) }
         }
 
         it("clears loaded builds and discards queued updates when the session changes") {
