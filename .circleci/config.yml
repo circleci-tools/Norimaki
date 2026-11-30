@@ -5,7 +5,7 @@ commands:
     steps:
       - restore_cache:
           keys:
-            - &gradle_cache_key gradle-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "settings.gradle" }}-{{ checksum "build.gradle" }}-{{ checksum "app/build.gradle" }}-{{ checksum "app/gradle.lockfile" }}
+            - &gradle_cache_key gradle-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "settings.gradle" }}-{{ checksum "build.gradle" }}-{{ checksum "app/build.gradle" }}-{{ checksum "app/gradle.lockfile" }}-{{ checksum "gradle/verification-metadata.xml" }}
 jobs:
   build:
     working_directory: ~/norimaki
