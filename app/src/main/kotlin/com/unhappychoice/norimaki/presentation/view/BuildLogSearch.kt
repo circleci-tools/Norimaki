@@ -10,9 +10,10 @@ import com.unhappychoice.norimaki.databinding.BuildStepViewBinding
 import com.unhappychoice.norimaki.extension.androidMainScheduler
 import com.unhappychoice.norimaki.extension.subscribeNext
 import com.unhappychoice.norimaki.presentation.adapter.BuildLogAdapter
-import com.unhappychoice.norimaki.presentation.log.BuildLog
 import com.unhappychoice.norimaki.presentation.log.LogMatch
+import com.unhappychoice.norimaki.presentation.log.LogSpan
 import io.reactivex.Observable
+import io.reactivex.Scheduler
 import io.reactivex.disposables.CompositeDisposable
 import io.reactivex.disposables.Disposables
 import io.reactivex.disposables.SerialDisposable
@@ -21,8 +22,10 @@ import java.util.concurrent.TimeUnit
 
 internal class BuildLogSearch(
     private val binding: BuildStepViewBinding,
-    private val log: BuildLog,
-    private val adapter: BuildLogAdapter
+    private val snapshot: () -> List<List<LogSpan>>,
+    private val adapter: BuildLogAdapter,
+    private val mainScheduler: Scheduler = androidMainScheduler(),
+    private val computationScheduler: Scheduler = Schedulers.computation()
 ) {
     private lateinit var search: SerialDisposable
     private var matches = LogMatchIndex.EMPTY
@@ -77,11 +80,11 @@ internal class BuildLogSearch(
         if (query.isEmpty() || logSearchPanel.visibility != View.VISIBLE) return@with
 
         logMatchCount.setText(R.string.build_log_searching)
-        val snapshot = log.snapshot()
         search.set(
-            Observable.timer(150, TimeUnit.MILLISECONDS, Schedulers.computation())
-                .flatMap { LogMatchIndex.find(snapshot, query) }
-                .observeOn(androidMainScheduler())
+            Observable.timer(150, TimeUnit.MILLISECONDS, mainScheduler)
+                .map { snapshot() }
+                .flatMap { LogMatchIndex.find(it, query).subscribeOn(computationScheduler) }
+                .observeOn(mainScheduler)
                 .subscribeNext {
                     matches = it
                     selected = 0
