@@ -312,7 +312,7 @@ class BuildStepViewTest {
             assertEquals(0 until 5, highlightedRange(output))
 
             query.setText("chec")
-            scheduler.advanceTimeBy(150, MILLISECONDS)
+            advanceSearch()
             query.text.clear()
             renderUpdates()
             assertEquals("", count.text.toString())
@@ -483,8 +483,13 @@ class BuildStepViewTest {
     }
 
     private fun finishSearch() {
-        scheduler.advanceTimeBy(150, MILLISECONDS)
+        advanceSearch()
         renderUpdates()
+    }
+
+    private fun advanceSearch() {
+        shadowOf(Looper.getMainLooper()).idleFor(150, MILLISECONDS)
+        scheduler.triggerActions()
     }
 
     private fun renderUpdates() {
