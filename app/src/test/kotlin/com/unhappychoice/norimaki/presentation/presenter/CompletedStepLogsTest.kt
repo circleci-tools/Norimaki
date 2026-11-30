@@ -92,6 +92,7 @@ class CompletedStepLogsTest {
             assertEquals(
                 listOf(
                     "first output",
+                    "",
                     "[Some output could not be loaded.]",
                     "accepted",
                     "[Action output limit reached.]",
