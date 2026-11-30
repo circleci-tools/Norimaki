@@ -3,6 +3,13 @@
 Open a build from **Recent Builds** or a project's build list. From its details, you can search
 step logs, inspect reported test failures, and save artifacts.
 
+## Filter a project's builds by branch
+
+1. Open the navigation menu and select a project. The branch filter is available in project build lists.
+2. Tap **Branch: All branches** or the currently selected branch. In **Filter by branch**, enter
+   the exact branch name or choose one of the suggested branches, then tap **Apply**.
+3. To clear the filter, reopen **Filter by branch** and tap **All branches**.
+
 ## Find text in a step log
 
 1. Tap a build step to open its log.

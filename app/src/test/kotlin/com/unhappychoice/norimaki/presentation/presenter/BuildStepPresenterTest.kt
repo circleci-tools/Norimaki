@@ -451,7 +451,7 @@ class BuildStepPresenterTest : DescribeSpec({
 
     listOf(false, true).forEach { outputFails ->
         val description = if (outputFails) {
-            "reports a completed action download failure in the log"
+            "shows available output without enabling Retry when a completed action download fails"
         } else {
             "keeps a completed action's plain output at the default color after a colored action"
         }
@@ -464,8 +464,7 @@ class BuildStepPresenterTest : DescribeSpec({
             val secondAction = action(5, Date(), 1).apply {
                 every { outputUrl } returns secondUrl
             }
-            val actions = if (outputFails) listOf(finishedAction) else listOf(finishedAction, secondAction)
-            val finishedStep = BuildStep("Run tests", actions)
+            val finishedStep = BuildStep("Run tests", listOf(finishedAction, secondAction))
             val finishedBuild = build("finished", listOf(finishedStep))
             val api = mockk<CircleCIAPIClientV1_1> {
                 every { getBuild("github", "owner", "repo", 42) } returns Observable.just(finishedBuild)
@@ -502,7 +501,7 @@ class BuildStepPresenterTest : DescribeSpec({
                 verify(exactly = 1) { view.showStep(finishedStep) }
                 presenter.logLoadFailed.value shouldBe false
                 if (outputFails) {
-                    presenter.logLines() shouldBe listOf("", "[Some output could not be loaded.]", "")
+                    presenter.logLines() shouldBe listOf("", "[Some output could not be loaded.]", "ok", "")
                 } else {
                     presenter.logLines() shouldBe listOf("error", "ok", "")
                     presenter.log[0].single().color shouldBe 0xFFF00000.toInt()
