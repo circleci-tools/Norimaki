@@ -63,6 +63,7 @@ internal class TestResultsClient(
             hasResults = hasResults || items.size() > 0
             val nextToken = page.stringOrNull("next_page_token")?.takeIf { it.isNotEmpty() }
             if (nextToken != null && !seenTokens.add(nextToken)) {
+                emitter.onNext(TestResults.FailurePage(failures))
                 throw IOException("Repeated test results page token")
             }
             if (nextToken != null && (seenTokens.size >= MAX_PAGES || nextToken.length > MAX_TOKEN_LENGTH)) {
