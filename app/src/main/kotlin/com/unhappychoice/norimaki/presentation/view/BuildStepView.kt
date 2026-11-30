@@ -28,7 +28,7 @@ class BuildStepView(context: Context, attr: AttributeSet) : BaseView<BuildStepVi
         binding.logLines.layoutManager = LinearLayoutManager(context)
         binding.logLines.itemAnimator = null
         binding.logLines.adapter = adapter
-        val search = BuildLogSearch(binding, presenter.log, adapter)
+        val search = BuildLogSearch(binding, presenter.log::snapshot, adapter)
         search.bind(bag)
         presenter.logSearchAvailable.asObservable().subscribeNext(search::setAvailable).addTo(bag)
         presenter.log.changes.subscribeNext {
