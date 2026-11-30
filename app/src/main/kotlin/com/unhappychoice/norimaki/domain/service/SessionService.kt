@@ -44,17 +44,19 @@ class VerifiedSession(
 
     internal fun end() = ended.onComplete()
 
-    internal fun startCancel(buildId: BuildId, cancel: Observable<*>): Observable<Build>? {
-        if (!pendingCancels.add(buildId)) return null
-        val release: () -> Unit = { pendingCancels.remove(buildId) }
-
-        return Observable.defer {
-            client.cancelBuild(buildId.vcsType, buildId.owner, buildId.repository, buildId.number)
+    internal fun startCancel(buildId: BuildId): Observable<Build>? {
+        if (ended.hasComplete() || !pendingCancels.add(buildId)) return null
+        val result = ReplaySubject.createWithSize<Build>(1)
+        Observable.defer {
+            if (ended.hasComplete()) Observable.empty<Build>()
+            else client.cancelBuild(buildId.vcsType, buildId.owner, buildId.repository, buildId.number)
         }
             .subscribeOn(Schedulers.io())
-            .takeUntil(cancel)
+            .takeUntil(ended.toObservable<Unit>())
             .doOnError { it.printStackTrace() }
-            .doFinally(release)
+            .doOnTerminate { pendingCancels.remove(buildId) }
+            .subscribe(result)
+        return result.hide()
     }
 
     internal fun workflowApprovals(workflowId: String): WorkflowApprovals =
