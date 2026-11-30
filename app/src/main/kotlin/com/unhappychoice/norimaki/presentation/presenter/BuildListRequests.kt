@@ -63,13 +63,10 @@ internal class BuildListRequests(
         if (!initialLoadSettled.hasComplete() || isLoading.value || !hasMore.value) return null
         val current = history.value
         val tail = current.builds.lastOrNull() ?: return requestPage(0).subscribeNext {}
-        var pageOffset = anchorOffset
         val source = fetchOlderBuilds(fetch, tail, current.ids, anchorOffset)
-            .map { page ->
-                pageOffset = page.offset
-                page.builds
-            }
-        return request(source, paginated = true).subscribeNext { anchorOffset = pageOffset }
+            .ofType(OlderBuildPage::class.java)
+            .map { BuildBatch(it.builds, it.offset, it.exhausted) }
+        return request(source, paginated = true).subscribeNext {}
     }
 
     fun reset(fetch: (Int) -> Observable<List<Build>> = this.fetch) {
@@ -99,16 +96,17 @@ internal class BuildListRequests(
                     Observable.defer { fetchDetails(build) }.subscribeOn(io)
                 }
             }
-        return request(refreshed, paginated = false) { pollIds.also { pollIds = null } }
+        return request(refreshed.map { BuildBatch(it) }, paginated = false) { pollIds.also { pollIds = null } }
     }
 
     private fun requestPage(offset: Int): Observable<Unit> {
         val fetchPage = fetch
-        return request(Observable.defer { fetchPage(offset) }.singleOrError().toObservable(), paginated = true)
+        val source = Observable.defer { fetchPage(offset) }.singleOrError().toObservable().map { BuildBatch(it) }
+        return request(source, paginated = true)
     }
 
     private fun request(
-        source: Observable<List<Build>>,
+        source: Observable<BuildBatch>,
         paginated: Boolean,
         pollIds: () -> Set<String>? = { null }
     ): Observable<Unit> {
@@ -116,26 +114,32 @@ internal class BuildListRequests(
         val response = source
             .subscribeOn(io)
             .observeOn(ui)
-            .concatMapSingle { builds ->
+            .concatMapSingle { batch ->
                 Single.create<Unit> { completion ->
-                    incoming.onNext(Response(number, builds, paginated, pollIds(), completion))
+                    incoming.onNext(Response(number, batch, paginated, pollIds(), completion))
                 }
             }
         if (!paginated) return response
 
         isLoading.value = true
         return response
-            .doOnError {
-                canRetryPage.value = true
-                isLoading.value = false
-            }
+            .switchIfEmpty(Observable.defer {
+                enablePageRetry()
+                Observable.empty()
+            })
+            .doOnError { enablePageRetry() }
             .doOnDispose { isLoading.value = false }
+    }
+
+    private fun enablePageRetry() {
+        canRetryPage.value = true
+        isLoading.value = false
     }
 
     private fun merge(response: Response): Single<Update> {
         val current = history.value
         val updatesOnly = !response.paginated && browsingOlderBuilds
-        val eligible = response.builds.distinctBy { it.uniqueId() }.filter { build ->
+        val eligible = response.batch.builds.distinctBy { it.uniqueId() }.filter { build ->
             val id = build.uniqueId()
             val latest = latestRequestByBuild[id]
             (!updatesOnly || id in current.ids) && (latest == null || latest <= response.number)
@@ -163,7 +167,7 @@ internal class BuildListRequests(
             if (response.paginated && update.overflow) browsingOlderBuilds = true
             if (!response.paginated && update.overflow) anchorOffset = 0
             val fullPollWindow = response.pollIds != null && update.added > 0 &&
-                response.builds.size == BUILD_POLL_PAGE_LIMIT * BUILD_LIST_PAGE_SIZE
+                response.batch.builds.size == BUILD_POLL_PAGE_LIMIT * BUILD_LIST_PAGE_SIZE
             if (!response.paginated && (update.overflow || fullPollWindow)) hasMore.value = true
             response.pollIds?.let { lastPollIds = it }
         }
@@ -174,8 +178,9 @@ internal class BuildListRequests(
         }
         if (retained !== current) history.value = retained
         if (response.paginated) {
-            if (page.value == 0) lastPollIds = response.builds.mapTo(hashSetOf()) { it.uniqueId() }
-            hasMore.value = response.builds.isNotEmpty()
+            if (page.value == 0) lastPollIds = response.batch.builds.mapTo(hashSetOf()) { it.uniqueId() }
+            response.batch.anchorOffset?.let { anchorOffset = it }
+            hasMore.value = !response.batch.exhausted
             page.value += 1
             canRetryPage.value = false
             isLoading.value = false
@@ -183,9 +188,15 @@ internal class BuildListRequests(
         response.completion.onSuccess(Unit)
     }
 
+    private data class BuildBatch(
+        val builds: List<Build>,
+        val anchorOffset: Int? = null,
+        val exhausted: Boolean = builds.isEmpty()
+    )
+
     private data class Response(
         val number: Long,
-        val builds: List<Build>,
+        val batch: BuildBatch,
         val paginated: Boolean,
         val pollIds: Set<String>?,
         val completion: SingleEmitter<Unit>

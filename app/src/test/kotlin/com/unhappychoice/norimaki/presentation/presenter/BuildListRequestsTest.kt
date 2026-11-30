@@ -155,6 +155,76 @@ class BuildListRequestsTest : DescribeSpec({
             }
         }
 
+        it("offers a retry after bounding a scan of repeated full pages") {
+            val scheduler = TestScheduler()
+            val retained = (BUILD_LIST_PAGE_SIZE downTo 1).map { build(it, "success") }
+            val offsets = mutableListOf<Int>()
+            var repeatFirstPage = true
+            val requests = BuildListRequests(scheduler, scheduler, scheduler, { Observable.empty() }) { offset ->
+                check(offsets.size <= OLDER_BUILD_SCAN_PAGE_LIMIT)
+                offsets.add(offset)
+                Observable.just(if (repeatFirstPage) retained else retained.drop(1 + offset))
+            }
+            val builds = requests.builds.test()
+            val initialLoad = requests.start()
+            try {
+                scheduler.triggerActions()
+                offsets.clear()
+                checkNotNull(requests.loadNextPage())
+                scheduler.triggerActions()
+
+                offsets shouldBe List(OLDER_BUILD_SCAN_PAGE_LIMIT.toInt()) { it * BUILD_LIST_PAGE_SIZE }
+                builds.assertValues(emptyList(), retained)
+                requests.page.value shouldBe 1
+                requests.isLoading.value shouldBe false
+                requests.hasMore.value shouldBe true
+                requests.canRetryPage.value shouldBe true
+
+                repeatFirstPage = false
+                offsets.clear()
+                checkNotNull(requests.loadNextPage())
+                scheduler.triggerActions()
+
+                offsets shouldBe listOf(0)
+                builds.assertValues(emptyList(), retained)
+                requests.page.value shouldBe 2
+                requests.isLoading.value shouldBe false
+                requests.hasMore.value shouldBe false
+                requests.canRetryPage.value shouldBe false
+                requests.loadNextPage() shouldBe null
+            } finally {
+                initialLoad.dispose()
+                builds.dispose()
+            }
+        }
+
+        it("publishes unseen builds from a short final page and stops pagination") {
+            val scheduler = TestScheduler()
+            val retained = (BUILD_LIST_PAGE_SIZE + 2 downTo 3).map { build(it, "success") }
+            val finalPage = (2 downTo 1).map { build(it, "success") }
+            val offsets = mutableListOf<Int>()
+            val requests = BuildListRequests(scheduler, scheduler, scheduler, { Observable.empty() }) { offset ->
+                offsets.add(offset)
+                Observable.just((retained + finalPage).drop(offset).take(BUILD_LIST_PAGE_SIZE))
+            }
+            val builds = requests.builds.test()
+            val initialLoad = requests.start()
+            try {
+                scheduler.triggerActions()
+                checkNotNull(requests.loadNextPage())
+                scheduler.triggerActions()
+
+                builds.assertValues(emptyList(), retained, retained + finalPage)
+                requests.hasMore.value shouldBe false
+                requests.canRetryPage.value shouldBe false
+                requests.loadNextPage() shouldBe null
+                offsets shouldBe listOf(0, 0, BUILD_LIST_PAGE_SIZE)
+            } finally {
+                initialLoad.dispose()
+                builds.dispose()
+            }
+        }
+
         it("loads every older build once after a newer build disappears") {
             val scheduler = TestScheduler()
             val apiBuilds = (40 downTo 1).map { build(it, "success") }.toMutableList()
@@ -196,9 +266,9 @@ class BuildListRequestsTest : DescribeSpec({
             val retainedIds = retained.map { it.uniqueId() }.toSet()
 
             fetchOlderBuilds(fetch, tail, retainedIds, BUILD_LIST_PAGE_SIZE).test()
-                .assertResult(OlderBuildPage(0, sameTime.take(1)))
+                .assertResult(OlderBuildPage(0, sameTime.take(1), exhausted = false))
             fetchOlderBuilds(fetch, sameTime.first(), retainedIds + sameTime.first().uniqueId(), 0).test()
-                .assertResult(OlderBuildPage(BUILD_LIST_PAGE_SIZE, sameTime.drop(1) + older))
+                .assertResult(OlderBuildPage(BUILD_LIST_PAGE_SIZE, sameTime.drop(1) + older, exhausted = true))
             offsets shouldBe listOf(BUILD_LIST_PAGE_SIZE, 0, 0, BUILD_LIST_PAGE_SIZE)
         }
 

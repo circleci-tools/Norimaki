@@ -172,6 +172,7 @@ tasks.register('validateReleaseTag') {
 }
 
 tasks.withType(Test) {
+    maxHeapSize = '1g'
     jacoco.includeNoLocationClasses = true
     jacoco.excludes = ['jdk.internal.*']
 }
