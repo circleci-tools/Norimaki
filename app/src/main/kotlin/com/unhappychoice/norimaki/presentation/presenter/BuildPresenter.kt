@@ -117,7 +117,7 @@ class BuildPresenter : PresenterNeedsToken<BuildView>() {
     fun cancel() {
         if (!isActive()) return
         val verified = account ?: return
-        val result = verified.startCancel(buildId, sessionEnded(verified)) ?: return
+        val result = verified.startCancel(buildId) ?: return
         cancelFailed.value = false
 
         result
