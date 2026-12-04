@@ -7,7 +7,17 @@ import io.reactivex.subjects.BehaviorSubject
 
 internal class WorkflowApprovals {
     private val state = BehaviorSubject.createDefault(WorkflowApprovalState())
-    val updates = state.hide()
+    val updates = state.distinctUntilChanged { previous, current ->
+        // Acknowledgement updates replay without triggering another refresh for current observers.
+        previous.outcome != null && current == previous.copy(outcome = null)
+    }
+    val pendingOutcome: WorkflowApprovalOutcome? get() = state.value!!.outcome
+
+    @Synchronized
+    fun acknowledge(outcome: WorkflowApprovalOutcome) {
+        val current = state.value!!
+        if (current.outcome === outcome) state.onNext(current.copy(outcome = null))
+    }
 
     fun canApprove(requestId: String): Boolean = state.value!!.let {
         !it.pending && requestId !in it.submitted

@@ -9,6 +9,7 @@ import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.view.View
@@ -30,10 +31,14 @@ import flow.Flow
 import io.mockk.every
 import io.mockk.mockk
 import io.reactivex.plugins.RxJavaPlugins
+import io.reactivex.schedulers.Schedulers
 import io.reactivex.schedulers.TestScheduler
 import io.reactivex.subjects.SingleSubject
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -247,6 +252,41 @@ class ArtifactDownloadFlowTest {
     }
 
     @Test
+    fun processesMainThreadEventsWhileARejectedPickerDestinationIsBeingDeleted() = withArtifacts { activity, app ->
+        val picker = activity.selectArtifact(activity.findViewById(R.id.artifact_list))
+        activity.artifactDownloads.selection = null
+        val destination = File.createTempFile("artifact-", ".txt", activity.cacheDir)
+        val deleteStarted = CountDownLatch(1)
+        val allowDelete = CountDownLatch(1)
+        val deleteCalls = AtomicInteger()
+        val worker = Executors.newSingleThreadExecutor()
+        RxJavaPlugins.setIoSchedulerHandler { Schedulers.from(worker) }
+        try {
+            activity.deliverDestination(picker, destination) {
+                deleteCalls.incrementAndGet()
+                deleteStarted.countDown()
+                check(allowDelete.await(5, TimeUnit.SECONDS))
+            }
+            assertTrue(deleteStarted.await(5, TimeUnit.SECONDS))
+            var eventProcessed = false
+            Handler(Looper.getMainLooper()).post { eventProcessed = true }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(eventProcessed)
+            assertTrue(destination.exists())
+
+            allowDelete.countDown()
+            worker.submit {}.get(5, TimeUnit.SECONDS)
+            assertFalse(destination.exists())
+            assertEquals(1, deleteCalls.get())
+            assertTrue(app.requests.isEmpty())
+        } finally {
+            allowDelete.countDown()
+            RxJavaPlugins.setIoSchedulerHandler { io }
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun letsTheUserRetryWhenNoDocumentPickerIsAvailable() = withArtifacts { activity, app ->
         val list = activity.findViewById<ListView>(R.id.artifact_list)
         val application = shadowOf(app)
@@ -286,9 +326,10 @@ class ArtifactDownloadFlowTest {
         assertFalse(list.isEnabled)
 
         app.module.direct.instance<SessionService>().replace("replacement-token").test().assertComplete()
-        assertFalse(destination.exists())
+        assertTrue(destination.exists())
         flushIo()
 
+        assertFalse(destination.exists())
         assertTrue(app.requests.isEmpty())
         assertTrue(list.isEnabled)
         assertEquals(View.GONE, list.visibility)
@@ -305,16 +346,27 @@ class ArtifactDownloadFlowTest {
     }
 
     @Test
-    fun deletesTheDestinationWhenThePickerReturnsToAnotherJob() = withArtifacts { activity, app ->
-        val picker = activity.selectArtifact(activity.findViewById(R.id.artifact_list))
-        Flow.get(activity).set(ArtifactsScreen(buildId.copy(number = 43)))
-        finishTransition()
-        val destination = File.createTempFile("artifact-", ".txt", activity.cacheDir)
-        activity.deliverDestination(picker, destination)
-        flushIo()
+    fun schedulesDeletionWhenResumingOnAnotherJob() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val app = activity.application as ArtifactDownloadTestApplication
+            activity.openArtifacts()
+            val picker = activity.selectArtifact(activity.findViewById(R.id.artifact_list))
+            Flow.get(activity).set(ArtifactsScreen(buildId.copy(number = 43)))
+            finishTransition()
+            val destination = File.createTempFile("artifact-", ".txt", activity.cacheDir)
+            controller.pause()
+            activity.deliverDestination(picker, destination)
+            flushIo()
+            assertTrue(destination.exists())
 
-        assertTrue(app.requests.isEmpty())
-        assertFalse(destination.exists())
+            controller.resume().postResume()
+            assertTrue(destination.exists())
+            flushIo()
+
+            assertTrue(app.requests.isEmpty())
+            assertFalse(destination.exists())
+        }
     }
 
     private fun withRestoredPicker(
@@ -383,9 +435,9 @@ class ArtifactDownloadFlowTest {
         return picker.requestCode
     }
 
-    private fun MainActivity.deliverDestination(request: Int, file: File) {
+    private fun MainActivity.deliverDestination(request: Int, file: File, beforeDelete: () -> Unit = {}) {
         val authority = "artifact-test"
-        val provider = ArtifactDocumentProvider(file)
+        val provider = ArtifactDocumentProvider(file, beforeDelete)
         provider.attachInfo(applicationContext, ProviderInfo().apply { this.authority = authority })
         ShadowContentResolver.registerProviderInternal(authority, provider)
         val result = Intent().setData(Uri.parse("content://$authority/document/artifact"))
@@ -406,7 +458,10 @@ class ArtifactDownloadFlowTest {
 private fun android.view.Menu.findItemByTitle(title: String) =
     (0 until size()).map(::getItem).single { it.title == title }
 
-private class ArtifactDocumentProvider(private val file: File) : ContentProvider() {
+private class ArtifactDocumentProvider(
+    private val file: File,
+    private val beforeDelete: () -> Unit
+) : ContentProvider() {
     override fun onCreate() = true
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
@@ -414,6 +469,7 @@ private class ArtifactDocumentProvider(private val file: File) : ContentProvider
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         check(method == "android:deleteDocument")
+        beforeDelete()
         check(file.delete())
         return Bundle.EMPTY
     }
